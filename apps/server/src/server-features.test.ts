@@ -13,11 +13,11 @@ const catalog = { eventId: "feature-event", event: { name: "機能試験イベ�
   { productCode: "00000002", name: "無管理商品", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: null } },
 ], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
 
-async function setup(realtimeHub?: RealtimeHub): Promise<{ app: FastifyInstance; db: ReturnType<typeof openDatabase> }> {
+async function setup(realtimeHub?: RealtimeHub) {
   const db = openDatabase(); const app = buildApp({ database: db, ...(realtimeHub ? { realtimeHub } : {}) }); apps.push(app);
   expect((await app.inject({ method: "PUT", url: "/api/v1/events/feature-event/catalog", payload: catalog })).statusCode).toBe(200);
-  await openRegisterForTest(app, "feature-event", "2026-08-02", "register-1");
-  return { app, db };
+  const cashSessionId = await openRegisterForTest(app, "feature-event", "2026-08-02", "register-1");
+  return { app, db, cashSessionId };
 }
 
 describe("在庫残数・領収書・会計保留", () => {
@@ -258,6 +258,72 @@ describe("在庫調整", () => {
       expect(movements()).toEqual(existingMovements);
       expect(holdLines()).toEqual(existingHoldLines);
     }
+  });
+
+  it("JANで販売した定期刊行物を取り込み、棚卸しと全部返品を同じ在庫に反映する（F-110）", async () => {
+    const { app, db, cashSessionId } = await setup();
+    const { eventId } = catalog;
+    const registerId = "register-1";
+    const productCode = "491217631016501000";
+    const started = await app.inject({ method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`, payload: { eventId, staffId: "001", terminalId: registerId, businessDate: catalog.event.businessDate } });
+    expect(started.statusCode).toBe(201);
+    const draft = started.json<SaleDraftDto>();
+    const draftUrl = `/api/v1/sale-drafts/${draft.draftId}`;
+    const scanned = await app.inject({ method: "POST", url: `${draftUrl}/periodicals`, headers: { "if-match": String(draft.version) }, payload: { code: productCode } });
+    expect(scanned.statusCode).toBe(201);
+    const paid = await app.inject({ method: "POST", url: `${draftUrl}/payments`, headers: { "if-match": String(scanned.json().version) }, payload: { kind: "cash", amountYen: 1100, tenderedYen: 1100 } });
+    expect(paid.statusCode).toBe(201);
+    const sale = await app.inject({ method: "POST", url: `${draftUrl}/finalize`, headers: { "idempotency-key": "periodical-sale" }, payload: { version: paid.json().version } });
+    expect(sale.statusCode).toBe(201);
+    const { transactionId } = sale.json();
+    expect(sale.json()).toMatchObject({ totalYen: 1100 });
+    const movements = () => db.prepare("SELECT product_id, type, quantity_delta FROM inventory_movements ORDER BY rowid").all();
+    const productId = `${eventId}:periodical:${productCode}`;
+    const originalMovement = { product_id: productId, type: "sale", quantity_delta: -1 };
+    expect(movements()).toEqual([originalMovement]);
+
+    const closing = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${cashSessionId}/checks/closing`, payload: { counted: [], terminalId: registerId } });
+    expect(closing.statusCode).toBe(201);
+    const { session } = (await app.inject(`/api/v1/business-sessions/current?eventId=${eventId}`)).json();
+    const closed = await app.inject({ method: "POST", url: `/api/v1/business-sessions/${session.businessSessionId}/close`, payload: { terminalId: registerId } });
+    expect(closed.statusCode).toBe(200);
+
+    const otherProduct = catalog.products[0]!;
+    const payload = { ...catalog, products: [
+      { ...otherProduct, inventory: { openingQuantity: 20 } },
+      { ...otherProduct, productCode, name: "定期刊行物", priceInclTax: 1100, inventory: { openingQuantity: 10 } },
+    ] };
+    const inventory = async () => {
+      const response = await app.inject(`/api/v1/events/${eventId}/inventory`);
+      expect(response.statusCode).toBe(200);
+      return response.json().products;
+    };
+    const balance = () => db.prepare("SELECT on_hand, version FROM inventory_balances WHERE event_id=? AND product_id=?").get(eventId, productId);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const imported = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload });
+      expect(imported.statusCode, imported.body).toBe(200);
+      expect(await inventory()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ productCode, openingQuantity: 10, remaining: 9 }),
+        expect.objectContaining({ productCode: otherProduct.productCode, openingQuantity: 20, remaining: 20 }),
+      ]));
+      expect(balance()).toEqual({ on_hand: 9, version: 1 });
+      expect(movements()).toEqual([originalMovement]);
+    }
+
+    const returnCashSessionId = await openRegisterForTest(app, eventId, catalog.event.businessDate, registerId);
+    const adjusted = await adjust(app, { productCode, newOnHand: 7, reason: "棚卸し" });
+    expect(adjusted.statusCode).toBe(200);
+    expect(adjusted.json()).toMatchObject({ remaining: 7 });
+    const returned = await app.inject({ method: "POST", url: `/api/v1/transactions/${transactionId}/full-return`, headers: { "idempotency-key": "periodical-return" }, payload: { cashSessionId: returnCashSessionId, terminalId: registerId, reason: "商品不良" } });
+    expect(returned.statusCode, returned.body).toBe(201);
+    expect(returned.json()).toMatchObject({ originalTransactionId: transactionId, totalYen: -1100 });
+    expect(await inventory()).toContainEqual(expect.objectContaining({ productCode, remaining: 8 }));
+    expect(balance()).toEqual({ on_hand: 8, version: 3 });
+    expect(movements()).toEqual([
+      originalMovement,
+      { product_id: productId, type: "adjustment", quantity_delta: -2 },
+      { product_id: productId, type: "return", quantity_delta: 1 },
+    ]);
   });
 
   it("未追跡商品は400 INVENTORY_NOT_TRACKED", async () => {

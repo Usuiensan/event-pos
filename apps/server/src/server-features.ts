@@ -63,10 +63,13 @@ export function registerServerFeatureRoutes(app: FastifyInstance, options: Optio
       if (opening === null) throw new CheckoutError(400, "INVENTORY_NOT_TRACKED", "在庫管理をしていない商品は調整できません");
       if (typeof body.newOnHand !== "number" || !Number.isSafeInteger(body.newOnHand) || body.newOnHand < 0) throw new CheckoutError(400, "INVENTORY_ADJUSTMENT_INVALID", "調整後の在庫数は0以上の整数で入力してください");
       if (typeof body.reason !== "string" || !body.reason.trim()) throw new CheckoutError(400, "INVENTORY_ADJUSTMENT_REASON_REQUIRED", "調整理由が必要です");
-      const newOnHand = body.newOnHand; const reason = body.reason.trim(); const productId = `${eventId}:${product.productCode}`;
+      const newOnHand = body.newOnHand; const reason = body.reason.trim();
       const db = options.database; const now = new Date().toISOString();
       db.exec("BEGIN IMMEDIATE");
       try {
+        const storedProduct = db.prepare("SELECT product_id FROM event_products WHERE event_id=? AND product_code=?").get(eventId, product.productCode) as { product_id: string } | undefined;
+        if (!storedProduct) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "商品が見つかりません");
+        const productId = storedProduct.product_id;
         const moved = db.prepare("SELECT COALESCE(SUM(quantity_delta),0) AS total FROM inventory_movements WHERE event_id=? AND product_id=?").get(eventId, productId) as { total: number };
         const before = opening + Number(moved.total); const delta = newOnHand - before;
         const balance = db.prepare("SELECT reserved FROM inventory_balances WHERE event_id=? AND product_id=?").get(eventId, productId) as { reserved: number } | undefined;
