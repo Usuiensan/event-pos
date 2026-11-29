@@ -15,6 +15,10 @@ export function draftMatchesBusiness(
 export function shouldApplyDraft(current: CheckoutDraft | null, incoming: CheckoutDraft): boolean {
   if (!current) return true;
   if (current.draftId === incoming.draftId) return incoming.version >= current.version;
+  if (current.state === "completed" && incoming.state === "completed") {
+    // 同時刻ならレジ別GETが売上の登録順で選んだ会計を適用する。
+    return incoming.updatedAt >= current.updatedAt;
+  }
   const incomingActive = isActiveDraft(incoming.state);
   if (!incomingActive && (isActiveDraft(current.state) || current.state === "completed")) return false;
   if (incomingActive && (current.state === "canceled" || current.state === "completed")) return true;
