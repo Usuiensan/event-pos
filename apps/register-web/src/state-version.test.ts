@@ -32,12 +32,21 @@ describe("REST状態の巻き戻り防止", () => {
 
   it.each(["canceled", "completed"] as const)("呼戻した会計の確定前後に別下書き (%s) が届いても表示を維持する", (state) => {
     const payment = { draftId: "recalled", state: "payment", version: 6, createdAt: "2026-08-02T00:00:00.000Z" } as CheckoutDraft;
-    const completed = { ...payment, state: "completed", version: 7 } as const;
-    const other = { draftId: "other", state, version: 3, createdAt: "2026-08-03T00:00:00.000Z" } as CheckoutDraft;
+    const completed = { ...payment, state: "completed", version: 7, updatedAt: "2026-08-04T00:00:00.000Z" } as const;
+    const other = { draftId: "other", state, version: 3, createdAt: "2026-08-03T00:00:00.000Z", updatedAt: "2026-08-03T00:00:00.000Z" } as CheckoutDraft;
 
     expect(shouldApplyDraft(payment, other)).toBe(false);
     expect(shouldApplyDraft(payment, completed)).toBe(true);
     expect(shouldApplyDraft(completed, other)).toBe(false);
+  });
+
+  it("別の完了会計は作成日時やversionにかかわらず確定日時で比較する（F-112）", () => {
+    const displayed = { draftId: "first-sale", state: "completed", version: 8, createdAt: "2026-08-02T00:02:00.000Z", updatedAt: "2026-08-02T00:03:00.000Z" } as CheckoutDraft;
+    const incoming = { draftId: "second-sale", state: "completed", version: 4, createdAt: "2026-08-02T00:01:00.000Z", updatedAt: "2026-08-02T00:04:00.000Z" } as CheckoutDraft;
+
+    expect(shouldApplyDraft(displayed, incoming)).toBe(true);
+    expect(shouldApplyDraft(incoming, displayed)).toBe(false);
+    expect(shouldApplyDraft(displayed, { ...incoming, updatedAt: displayed.updatedAt })).toBe(true);
   });
 
   it("会計完了後に届いた同じ下書きの支払中応答を拒否する", () => {
