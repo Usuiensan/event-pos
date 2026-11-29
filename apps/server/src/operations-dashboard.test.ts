@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "./app.js";
 import { openDatabase } from "./db.js";
+import { PrinterHostFailure, type PrinterHost } from "./print-queue.js";
 import { openRegisterForTest, signInForTest } from "./test-support.js";
 
 const apps: FastifyInstance[] = [];
@@ -123,6 +124,37 @@ describe("責任者運用ダッシュボード", () => {
     const finalized = await app.inject({ method: "POST", url: `${draftUrl}/finalize`, headers: { "idempotency-key": "dashboard-pickup-finalize" }, payload: { version: paid.json().version } });
     expect(finalized.statusCode).toBe(201);
     expect(await closingBlockers()).toEqual([]);
+  });
+
+  it("用紙切れで止まった取り置き票を要確認一覧に出す（F-115）", async () => {
+    const printerHost: PrinterHost = {
+      async accept(job) {
+        if (job.documentType === "hold_ticket") throw new PrinterHostFailure({ code: "PAPER_OUT", message: "用紙切れ", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true });
+        return { jobId: job.jobId, bytesSha256: job.bytesSha256!, payloadLength: job.expectedBytesLength!, acceptedBytes: job.expectedBytesLength!, completionEvidence: "transport_accepted", duplicate: false };
+      },
+    };
+    const app = buildApp({ database: openDatabase(), printerHost }); apps.push(app);
+    const eventId = "dashboard-hold-print";
+    const businessDate = "2026-08-03";
+    const registerId = "register-1";
+    const productCode = "00000001";
+    const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: {
+      eventId, products: [{ productCode, name: "予約商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" }], quickEntries: [], staffMembers: [],
+    } });
+    expect(saved.statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, registerId);
+    const hold = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId, registerId, terminalId: registerId, lines: [{ productCode, quantity: 1 }] } });
+    expect(hold.statusCode).toBe(201);
+    const { holdId, printJobId } = hold.json();
+    const job = await app.inject({ method: "GET", url: `/api/v1/print-jobs/${printJobId}` });
+    expect(job.json().state).toBe("retry_wait");
+    expect(job.json().deliveryCertainty).toBe("not_sent");
+    const dashboard = await app.inject({ url: `/api/v1/operations/dashboard?eventId=${eventId}&businessDate=${businessDate}`, headers: { "x-pos-role": "manager", "x-pos-actor-id": "002" } });
+    expect(dashboard.statusCode).toBe(200);
+    const closingBlocker = dashboard.json().holds.closingBlockers.find((item: { holdId: string }) => item.holdId === holdId);
+    expect(closingBlocker.printAttention).toBe(1);
+    expect(dashboard.json().holds.confirmationRequired).toHaveLength(1);
+    expect(dashboard.json().holds.confirmationRequired[0].holdId).toBe(holdId);
   });
 
   it("同じ現金箱の点検を営業ごとの現金セッションに紐づける（F-055）", async () => {

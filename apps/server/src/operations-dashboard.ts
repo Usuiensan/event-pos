@@ -43,7 +43,7 @@ export function registerOperationsDashboard(app: FastifyInstance, options: { dat
       FROM cash_checks cc JOIN cash_sessions cs ON cs.session_id=cc.session_id
       WHERE cs.event_id=? AND cs.business_date=? GROUP BY cc.session_id,cc.kind`).all(request.query.eventId, request.query.businessDate);
     const holds = options.database.prepare(`SELECT h.hold_id AS holdId,h.public_reference_display AS publicReferenceDisplay,h.state,h.business_session_id AS businessSessionId,h.created_at AS createdAt,
-      EXISTS(SELECT 1 FROM print_jobs p WHERE p.transaction_id='hold:' || h.hold_id AND p.document_type='hold_ticket' AND (p.state IN ('failed','device_fault') OR p.delivery_certainty='unknown')) AS printAttention,
+      EXISTS(SELECT 1 FROM print_jobs p WHERE p.transaction_id='hold:' || h.hold_id AND p.document_type='hold_ticket' AND (p.state IN ('failed','device_fault') OR p.delivery_certainty='unknown' OR EXISTS(SELECT 1 FROM printer_operations o WHERE o.payload_ref=p.job_id AND o.block_reason='device_fault'))) AS printAttention,
       EXISTS(SELECT 1 FROM hold_lines l
         JOIN inventory_balances i ON i.event_id=h.event_id AND i.product_id=l.product_id
         JOIN json_each((SELECT catalog_json FROM event_catalogs WHERE event_id=h.event_id),'$.products') p ON json_extract(p.value,'$.productCode')=l.product_code
