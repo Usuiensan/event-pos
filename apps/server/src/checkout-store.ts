@@ -722,6 +722,9 @@ export function finalizeSale(db: PosDatabase, draftId: string, version: number, 
     failureInjector?.("after_print_job");
     const completedVersion = version + 1;
     db.prepare("UPDATE sale_drafts SET state='completed',version=?,completed_transaction_id=?,updated_at=? WHERE draft_id=?").run(completedVersion, transactionId, now, draftId);
+    // 確定した会計の年齢確認要求も、登録中止時と同じ扱いで取り消す（F-113）。
+    // 取り消さないと、次の下書きの顧客画面に前客の確認済み表示が残る。
+    cancelDraftAgeRequests(db, draftId, now);
     const result: FinalizeResult = { transactionId, draftId, draftVersion: completedVersion, publicReference: reference.raw, publicReferenceDisplay: reference.display, subtotalYen: calculation.subtotalYen, discountTotalYen: calculation.discountTotalYen, taxTotalYen: calculation.taxTotalYen, totalYen: calculation.totalYen, paymentKind, printJobId, printState: "pending", completedAt: now };
     db.prepare("INSERT INTO idempotency_records (scope,idempotency_key,request_hash,response_json,transaction_id,created_at) VALUES ('sale-finalize',?,?,?,?,?)").run(idempotencyKey, requestHash, JSON.stringify(result), transactionId, now);
     updateProjection(db, draftId);

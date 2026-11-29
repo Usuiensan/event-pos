@@ -216,4 +216,37 @@ describe("顧客画面realtime境界", () => {
     expect(ageConfirmation).toMatchObject({ requestId, draftId: nextDraft.draftId, minimumAge: 18, state: "canceled" });
     expect(ageConfirmation.respondedAt).toBe(resumed.json().updatedAt);
   });
+
+  it("確定した会計の年齢確認要求は次の下書きの顧客画面に出ない（F-113）", async () => {
+    const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
+    const eventId = "realtime-age-finalize";
+    const catalogAge = { eventId, products: [{ productCode: "00000001", name: "年齢確認商品", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", ageCheck: "18" }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalogAge })).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, "2026-08-02", "register-1");
+    let draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId, staffId: "001", terminalId: "register-1", businessDate: "2026-08-02" } })).json();
+    const requested = await app.inject({ method: "POST", url: "/api/v1/registers/register-1/age-confirmation-requests", payload: { draftId: draft.draftId, minimumAge: 18 } });
+    expect(requested.statusCode).toBe(201);
+    const { requestId } = requested.json();
+    expect((await app.inject({ method: "POST", url: "/api/v1/customer-displays/customer-1/age-confirmations", payload: { registerId: "register-1", requestId, response: "yes" } })).statusCode).toBe(201);
+    const verified = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/age-verifications`, headers: { "if-match": String(draft.version) }, payload: { minimumAge: 18, method: "id_visual", result: "passed", confirmerId: "001", terminalId: "register-1" } });
+    expect(verified.statusCode).toBe(201); draft = verified.json();
+    const line = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
+    expect(line.statusCode).toBe(201); draft = line.json();
+    const payment = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/payments`, headers: { "if-match": String(draft.version) }, payload: { kind: "cash", amountYen: 100, tenderedYen: 100 } });
+    expect(payment.statusCode).toBe(201);
+    const finalized = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/finalize`, headers: { "idempotency-key": "realtime-age-finalize" }, payload: { version: payment.json().version } });
+    expect(finalized.statusCode).toBe(201);
+    expect(db.prepare("SELECT state FROM age_confirmation_requests WHERE request_id=?").get(requestId)).toEqual({ state: "canceled" });
+    const next = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId, staffId: "001", terminalId: "register-1", businessDate: "2026-08-02" } })).json();
+    const status = (await app.inject({ method: "GET", url: `/api/v1/registers/register-1/customer-display-status?eventId=${eventId}` })).json();
+    // 確定で取り消された要求は「canceled」として返るが、レジ画面は canceled を表示しない（main.tsx）。
+    expect(status.ageConfirmation).toMatchObject({ requestId, draftId: draft.draftId, minimumAge: 18, state: "canceled" });
+    const nextLine = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${next.draftId}/lines`, headers: { "if-match": String(next.version) }, payload: { productCode: "00000001" } });
+    expect(nextLine.statusCode).toBe(201);
+    const nextPayment = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${next.draftId}/payments`, headers: { "if-match": String(nextLine.json().version) }, payload: { kind: "cash", amountYen: 100, tenderedYen: 100 } });
+    expect(nextPayment.statusCode).toBe(201);
+    const unverified = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${next.draftId}/finalize`, headers: { "idempotency-key": "realtime-age-finalize-next" }, payload: { version: nextPayment.json().version } });
+    expect(unverified.statusCode).toBe(422);
+    expect(unverified.json().error.code).toBe("AGE_VERIFICATION_REQUIRED");
+  });
 });
