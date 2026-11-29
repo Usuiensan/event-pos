@@ -85,7 +85,28 @@ describe("在庫残数・領収書・会計保留", () => {
     expect(canonicalIr).not.toContain("商品代");
     expect((await app.inject({ method: "POST", url: "/api/v1/transactions/not-found/official-receipts", payload: input })).statusCode).toBe(404);
   });
+
+  it("値引きした領収書の明細は値引き前金額で印字し合計と一致する（F-114）", async () => {
+    const { app } = await setup();
+    let draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId: "feature-event", staffId: "001", terminalId: "register-1", businessDate: "2026-08-02" } })).json();
+    const line = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
+    expect(line.statusCode).toBe(201); draft = line.json();
+    const discounted = await app.inject({ method: "PATCH", url: `/api/v1/sale-drafts/${draft.draftId}/lines/${draft.lines[0].lineId}`, headers: { "if-match": String(draft.version) }, payload: { manualDiscount: { kind: "amount", value: 20 } } });
+    expect(discounted.statusCode).toBe(200); draft = discounted.json();
+    const payment = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/payments`, headers: { "if-match": String(draft.version) }, payload: { kind: "cash", amountYen: 90, tenderedYen: 90 } });
+    expect(payment.statusCode).toBe(201);
+    const sale = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/finalize`, headers: { "idempotency-key": "receipt-discount-sale" }, payload: { version: payment.json().version } });
+    expect(sale.statusCode).toBe(201);
+    expect(sale.json().totalYen).toBe(90);
+    const official = await app.inject({ method: "POST", url: `/api/v1/transactions/${sale.json().transactionId}/official-receipts`, payload: { payeeName: "山田", memo: "商品代", terminalId: "register-1" } });
+    expect(official.statusCode).toBe(201);
+    const receipt = await app.inject({ method: "GET", url: `/api/v1/print-jobs/${official.json().printJobId}` });
+    expect(receipt.statusCode).toBe(200);
+    const rows = receipt.json().payload.document.nodes.filter((node: { kind: string }) => node.kind === "row").map((node: { left: string; right: string }) => [node.left, node.right]);
+    expect(rows).toEqual([["在庫商品", "1点 ¥110"], ["20円値引", "-¥20"], ["合計", "¥90"]]);
+  });
 });
+
 
 describe("保留・呼戻しと顧客画面", () => {
   const registerId = "register-1";
