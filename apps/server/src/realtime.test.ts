@@ -217,6 +217,60 @@ describe("顧客画面realtime境界", () => {
     expect(ageConfirmation.respondedAt).toBe(resumed.json().updatedAt);
   });
 
+  it.each(["requested", "acknowledged"])("保留で年齢確認要求（%s）を取り消し、呼戻し後に再要求できる（F-122）", async (state) => {
+    const { app, draft } = await setup();
+    const draftUrl = `/api/v1/sale-drafts/${draft.draftId}`;
+    const registerUrl = "/api/v1/registers/register-1";
+    const statusUrl = `${registerUrl}/customer-display-status?eventId=${catalog.eventId}`;
+    const displayUrl = `/api/v1/customer-displays/customer-1?registerId=register-1&eventId=${catalog.eventId}`;
+    const requestAge = () => app.inject({ method: "POST", url: `${registerUrl}/age-confirmation-requests`, payload: { draftId: draft.draftId, minimumAge: 20 } });
+    const answerYes = (requestId: string) => app.inject({ method: "POST", url: "/api/v1/customer-displays/customer-1/age-confirmations", payload: { registerId: "register-1", requestId, response: "yes" } });
+    const added = await app.inject({ method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
+    expect(added.statusCode).toBe(201);
+    const requested = await requestAge();
+    expect(requested.statusCode).toBe(201);
+    const { requestId } = requested.json();
+    if (state === "acknowledged") expect((await answerYes(requestId)).statusCode).toBe(201);
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toMatchObject({ requestId, draftId: draft.draftId, minimumAge: 20, state });
+    const verified = await app.inject({ method: "POST", url: `${draftUrl}/age-verifications`, headers: { "if-match": String(added.json().version) }, payload: { minimumAge: 18, method: "id_visual", result: "passed", confirmerId: "001", terminalId: "register-1" } });
+    expect(verified.statusCode).toBe(201);
+    const before = (await app.inject(displayUrl)).json();
+    expect(before.lines).toHaveLength(1);
+
+    const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } });
+    expect(parked.statusCode).toBe(201);
+    expect((await app.inject(displayUrl)).json()).toMatchObject({ draftId: draft.draftId, state: "parked", lines: before.lines, totals: { totalYen: 100 } });
+    const canceled = (await app.inject(statusUrl)).json().ageConfirmation;
+    expect(canceled).toMatchObject({ requestId, draftId: draft.draftId, state: "canceled" });
+
+    const next = await app.inject({ method: "POST", url: `${registerUrl}/sale-drafts`, payload: { eventId: catalog.eventId, staffId: "staff-1", terminalId: "register-1", businessDate: "2026-08-02" } });
+    expect(next.statusCode).toBe(201);
+    const nextDraft = next.json();
+    expect(nextDraft.draftId).not.toBe(draft.draftId);
+    const nextUrl = `/api/v1/sale-drafts/${nextDraft.draftId}`;
+    const nextAdded = await app.inject({ method: "POST", url: `${nextUrl}/lines`, headers: { "if-match": String(nextDraft.version) }, payload: { productCode: "00000001" } });
+    expect(nextAdded.statusCode).toBe(201);
+    expect((await app.inject(displayUrl)).json()).toMatchObject({ draftId: nextDraft.draftId, state: "editing", totals: { totalYen: 100 } });
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toEqual(canceled);
+    const late = await answerYes(requestId);
+    expect(late.statusCode).toBe(409);
+    expect(late.json().error.code).toBe("AGE_CONFIRMATION_NOT_PENDING");
+
+    expect((await app.inject({ method: "DELETE", url: nextUrl, headers: { "if-match": String(nextAdded.json().version) } })).statusCode).toBe(200);
+    const resumed = await app.inject({ method: "POST", url: `${registerUrl}/parked-drafts/resume`, payload: { parkReference: parked.json().parkReference, terminalId: "register-1", eventId: catalog.eventId } });
+    expect(resumed.statusCode).toBe(200);
+    expect(resumed.json()).toMatchObject({ draftId: draft.draftId, state: "editing" });
+    expect(resumed.json().ageVerifications).toEqual(verified.json().ageVerifications);
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toEqual(canceled);
+    const renewed = await requestAge();
+    expect(renewed.statusCode).toBe(201);
+    const newRequestId = renewed.json().requestId;
+    expect(newRequestId).not.toBe(requestId);
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toMatchObject({ requestId: newRequestId, draftId: draft.draftId, minimumAge: 20, state: "requested" });
+    expect((await answerYes(newRequestId)).statusCode).toBe(201);
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toMatchObject({ requestId: newRequestId, state: "acknowledged" });
+  });
+
   it("確定した会計の年齢確認要求は次の下書きの顧客画面に出ない（F-113）", async () => {
     const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
     const eventId = "realtime-age-finalize";
