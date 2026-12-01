@@ -203,6 +203,18 @@ describe("durable checkout API", () => {
     expect(response.json().lines).toMatchObject([{ productCode: "491217631016501000", name: "定期刊行物 17631 2026年1月号", priceInclTax: 1100, taxCategory: "exclusive_10", source: "scan" }]);
     expect((await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/periodicals`, headers: { "if-match": "2" }, payload: { code: "4912176310165" } })).statusCode).toBe(400);
   });
+  it("販売停止の定期刊行物は18桁バーコード経由でも販売できない", async () => {
+    const { app, db } = makeApp();
+    const offSaleCatalog = { ...catalog, products: [...catalog.products, { productCode: "491217631016501000", name: "定期刊行物 17631 2026年1月号", priceInclTax: 1100, taxRate: 10, taxCategory: "inclusive_10", saleState: "off_sale" }] };
+    await installCatalog(app, offSaleCatalog);
+    const draft = await startDraft(app);
+    const response = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/periodicals`, headers: { "if-match": String(draft.version) }, payload: { code: "491217631016501000" } });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatchObject({ code: "PRODUCT_OFF_SALE" });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM sale_draft_lines WHERE draft_id=? AND status='active'").get(draft.draftId)).toEqual({ count: 0 });
+    expect(db.prepare("SELECT version FROM sale_drafts WHERE draft_id=?").get(draft.draftId)).toEqual({ version: draft.version });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM inventory_movements WHERE event_id=?").get(catalog.eventId)).toEqual({ count: 0 });
+  });
   it("元売上を変更せず全部返品を支払・現金・在庫・税へ逆仕訳し、返品レシートを作る", async () => {
     const { app, db } = makeApp(); await installCatalog(app);
     let draft = await startDraft(app); draft = await addLine(app, draft, "00000001", 1); draft = await addPayment(app, draft, "cash", 110, 500);
