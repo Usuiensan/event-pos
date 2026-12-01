@@ -31,6 +31,7 @@ import { canOpenCashOperationsForReopen } from "./register-lifecycle.js";
 import { createUuid } from "./uuid.js";
 import { loadStockDisplaySettings, normalizeStockDisplaySettings, stockIndicatorText, stockToneClass, storeStockDisplaySettings, type StockDisplaySettings } from "./stock-display-settings.js";
 import { classifyScan, nextInputBuffer, scanRouteFor } from "./scan-routing.js";
+import { registerKeyboardAction, visibleRegisterProducts } from "./register-operation.js";
 import "./styles.css";
 
 const initialCatalog: EventCatalog = demoCatalog;
@@ -310,7 +311,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const canOpenPayment = canOpenDraftPayment(serverDraft) && !checkoutLocked;
   const autoDiscounts = calculateAutoDiscounts(activeCart.reduce((quantities, line) => quantities.set(line.product.productCode, (quantities.get(line.product.productCode) ?? 0) + line.quantity), new Map<string, number>()), catalog.autoDiscountRules ?? []);
   const autoDiscountYen = autoDiscounts.reduce((sum, discount) => sum + discount.discountYen, 0);
-  const visibleProducts = catalog.products.filter((product) => productTab === "all" || product.tabId === productTab);
+  const visibleProducts = visibleRegisterProducts(catalog.products, productTab);
   const total = authoritativeTotal ?? activeCart.reduce((sum, line) => sum + line.product.priceInclTax * line.quantity, 0) - autoDiscountYen;
   const totalDiscountYen = role === "customer" ? projectedDiscounts.reduce((sum, discount) => sum + discount.amountYen, 0) : serverDraft?.calculation.discountTotalYen ?? autoDiscountYen;
   const routedSpeech = useMemo<SpeechPlayer>(() => ({
@@ -637,23 +638,27 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
       const target = event.target;
       const isFormInput = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || (target instanceof HTMLElement && target.isContentEditable);
       if (showSignIn || selectedLine !== null || isFormInput) return;
+       const action = registerKeyboardAction({ key: event.key, inputBuffer: inputBufferRef.current, checkoutLocked, total, showPayment });
+       if (action === "clear-payment-input") { event.preventDefault(); updateInputBuffer(""); return; }
+       if (action === "next-transaction") { event.preventDefault(); clearFinishedTransaction(); return; }
        if (event.key === "*" || event.key === "Multiply") { event.preventDefault(); if (inputBufferRef.current === "4") applyLastAddedQuantityShortcut(); updateInputBuffer(""); return; }
        if (/^[0-9]$/.test(event.key) || /^[\x21-\x7E]$/.test(event.key)) { const next = nextInputBuffer(inputBufferRef.current, event.key); if (next !== inputBufferRef.current) { event.preventDefault(); updateInputBuffer(next); } return; }
        if (event.key === "Escape") { updateInputBuffer(""); return; }
-       if (event.key === "Enter" && inputBufferRef.current) {
+       if (action === "finish-zero-cash" || action === "finish-cash-input") {
          event.preventDefault();
+         if (action === "finish-zero-cash") { finishPayment("現金", 0); return; }
          const scanned = inputBufferRef.current; updateInputBuffer("");
          const route = scanRouteFor(scanned, { checkoutLocked, total });
          if (route === "barcode") { handleBarcode(scanned); return; }
          if (route === "discard") return;
-        finishPayment("現金", Number(scanned));
+         finishPayment("現金", Number(scanned));
         return;
       }
       if (checkoutLocked) { event.preventDefault(); return; }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-   }, [checkoutLocked, lastAddedShortcut, role, selectedLine, showSignIn, total, catalog.products]);
+   }, [checkoutLocked, lastAddedShortcut, role, selectedLine, showSignIn, showPayment, total, catalog.products]);
   useEffect(() => {
     let cancelled = false;
     setCatalogStatus("loading");
