@@ -392,11 +392,13 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
       // 年齢確認が不足したまま支払・確定へ進ませない（F-076）。確認完了後に店員が支払操作をやり直す。
       if (openPendingAgeVerification(draft)) return;
       const kind: PaymentKind = ({ "現金": "cash", "クレジット": "credit", "売掛": "accounts_receivable", "無配": "no_charge" } as const)[method];
+      const noChargeRegistered = draft.payments.some((payment) => payment.kind === "no_charge");
+      if (noChargeRegistered && kind !== "no_charge") return showOperationError("支払い内訳で無配の「取消」を押してから、支払方法を選んでください。");
+      if (!noChargeRegistered && kind === "no_charge" && draft.payments.length > 0) return showOperationError("無配は他の支払と併用できません。登録済みの支払いを取り消してから選んでください。");
       const paidYen = draft.payments.reduce((sum, payment) => sum + payment.amountYen, 0);
       const remainingYen = draft.calculation.totalYen - paidYen;
       const amount = method === "現金" ? tenderedAmount ?? Number(inputBuffer) : 0;
-      if (kind === "no_charge" && draft.payments.length > 0) return showOperationError("無配は他の支払と併用できません。登録済みの支払いを取り消してから選んでください。");
-      if (remainingYen > 0 || draft.payments.length === 0) {
+      if (!noChargeRegistered && (remainingYen > 0 || draft.payments.length === 0)) {
         if (method === "現金" && remainingYen > 0) {
           if ((tenderedAmount === undefined && !inputBuffer) || !Number.isSafeInteger(amount) || amount < remainingYen) return showOperationError(`預り金が不足しています（お預り${amount.toLocaleString()}円／合計${draft.calculation.totalYen.toLocaleString()}円）。あと${remainingYen.toLocaleString()}円以上を入力してください。`);
           if (amount - remainingYen >= 10000) return showOperationError("お釣りが10,000円以上になる預り金は入力できません。");
@@ -404,10 +406,18 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
         draft = await checkoutApi.addPayment(draft.draftId, draft.version, { kind, amountYen: kind === "no_charge" ? 0 : remainingYen, ...(kind === "cash" ? { tenderedYen: amount } : {}) });
         applyDraft(draft);
       }
-      const keyName = storageKey(`finalize-${draft.draftId}`); const idempotencyKey = localStorage.getItem(keyName) ?? createUuid(); localStorage.setItem(keyName, idempotencyKey);
-      await checkoutApi.finalize(draft.draftId, draft.version, idempotencyKey);
+      const keyName = storageKey(`finalize-${draft.draftId}-${draft.version}`);
+      const idempotencyKey = localStorage.getItem(keyName) ?? createUuid();
+      localStorage.setItem(keyName, idempotencyKey);
+      let completed: CheckoutDraft | null = null;
+      try {
+        await checkoutApi.finalize(draft.draftId, draft.version, idempotencyKey);
+      } catch (error) {
+        completed = await checkoutApi.getDraft(draft.draftId).catch(() => null);
+        if (completed?.state !== "completed") throw error;
+      }
       inventoryRefreshRef.current();
-      const completed = await checkoutApi.getDraft(draft.draftId);
+      completed ??= await checkoutApi.getDraft(draft.draftId);
       if (draftRef.current?.draftId === completed.draftId) { applyDraft(completed); updateInputBuffer(""); }
       playOperationSound("complete", audioSettings.tapVolume); localStorage.removeItem(keyName);
       if (method === "現金" && remainingYen > 0 && amount > remainingYen) speakChangeReady(routedSpeech); else speakReceiptReady(routedSpeech);
