@@ -27,7 +27,6 @@ import {
 import type { RealtimeHub } from "./realtime.js";
 import { createFullReturn, createManualRefund, searchReturnableTransactions } from "./returns.js";
 import { AuthError, requireAuthActor } from "./auth.js";
-import { assertRegisterOpen } from "./business-store.js";
 import { carryHold, createHold, findHold, releaseHold, reprintHoldTicket, requestHoldCarryover } from "./holds.js";
 
 type PrintQueue = { trigger(): void };
@@ -70,12 +69,28 @@ function draftReply(reply: FastifyReply, draft: ReturnType<typeof getSaleDraft>)
 }
 
 export function registerCheckoutRoutes(app: FastifyInstance, options: CheckoutRouteOptions): void {
-  app.post<{ Body: { eventId?: string; registerId?: string; terminalId?: string; lines?: Array<{ productCode: string; quantity: number }>; allowShortage?: boolean } }>("/api/v1/holds", async (request, reply) => {
+  app.post<{ Body: { eventId?: string; registerId?: string; terminalId?: string; draftId?: string; version?: number; lines?: Array<{ productCode: string; quantity: number }>; allowShortage?: boolean } }>("/api/v1/holds", async (request, reply) => {
     try {
-      const actor = requireAuthActor(options.database, request, "operator", options.authRequired ?? false); const eventId = request.body?.eventId ?? actor.eventId; const registerId = request.body?.registerId ?? "";
-      const state = assertRegisterOpen(options.database, eventId, registerId);
-      const result = createHold(options.database, { eventId, businessDate: state.businessDate, sessionNo: state.sessionNo, businessSessionId: state.businessSessionId, actorId: options.authRequired ? actor.responsibleNumber : headerValue(request.headers["x-pos-actor-id"]) ?? "unsigned-operator", terminalId: request.body?.terminalId ?? registerId, lines: request.body?.lines ?? [], allowShortage: !!request.body?.allowShortage });
-      options.printQueue?.trigger(); return reply.code(201).send(result);
+      const actor = requireAuthActor(options.database, request, "operator", options.authRequired ?? false);
+      const { eventId = actor.eventId, registerId = "", terminalId = registerId, draftId, version, lines, allowShortage } = request.body ?? {};
+      const input = { eventId, registerId, terminalId, actorId: options.authRequired ? actor.responsibleNumber : headerValue(request.headers["x-pos-actor-id"]) ?? "unsigned-operator" };
+      let result;
+      if (draftId !== undefined || version !== undefined) {
+        if (options.authRequired && (actor.eventId !== eventId || actor.terminalId !== terminalId)) {
+          throw new AuthError(403, "FORBIDDEN", "このイベント・端末で取り置きを作成する権限がありません");
+        }
+        if (typeof draftId !== "string" || !draftId.trim() || typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 || lines !== undefined || allowShortage !== undefined) {
+          throw new CheckoutError(400, "HOLD_INPUT_INVALID", "取り置き元の下書きIDと版を指定してください");
+        }
+        result = createHold(options.database, { ...input, sourceDraft: { draftId, version } });
+      } else {
+        result = createHold(options.database, { ...input, lines: lines ?? [], allowShortage: !!allowShortage });
+      }
+      if (!result.replayed) {
+        if (result.draft) notifyDraft(options, result.draft);
+        options.printQueue?.trigger();
+      }
+      return reply.code(201).send({ ...result.hold, ...(result.draft ? { draft: result.draft } : {}) });
     } catch (error) { return sendError(reply, error); }
   });
   app.get<{ Querystring: { eventId?: string; reference?: string } }>("/api/v1/holds/find", async (request, reply) => {

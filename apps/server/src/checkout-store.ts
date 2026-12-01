@@ -533,14 +533,18 @@ export function restoreHoldsForCanceledDraft(db: PosDatabase, draftId: string, e
     WHERE event_id=? AND claimed_draft_id=? AND state='claimed'`).run(eventId, draftId);
 }
 
+export function markDraftCanceled(db: PosDatabase, draftId: string, version: number): void {
+  const canceledAt = bump(db, draftId, version, "canceled");
+  cancelDraftAgeRequests(db, draftId, canceledAt);
+}
+
 export function cancelSaleDraft(db: PosDatabase, draftId: string, version: number): SaleDraftDto {
   return immediate(db, () => {
     const row = draftRow(db, draftId);
     const wasParked = row.state === "parked";
     if (!wasParked) assertMutable(db, row, version);
     else if (Number(row.version) !== version) throw new CheckoutError(409, "DRAFT_VERSION_CONFLICT", "販売ドラフトが別端末で更新されています");
-    const canceledAt = bump(db, draftId, version, "canceled");
-    cancelDraftAgeRequests(db, draftId, canceledAt);
+    markDraftCanceled(db, draftId, version);
     restoreHoldsForCanceledDraft(db, draftId, String(row.event_id));
     if (wasParked) {
       // 保留下書きの中止で、別の下書きを表示中の顧客画面を上書きしない（F-106）。

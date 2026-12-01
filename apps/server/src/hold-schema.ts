@@ -18,6 +18,12 @@ export function applyHoldSchema(db: PosDatabase): void {
       FOREIGN KEY(product_id) REFERENCES event_products(product_id)
     );
     CREATE INDEX IF NOT EXISTS ix_holds_event_state ON holds(event_id,state,created_at DESC);
+    CREATE TABLE IF NOT EXISTS hold_draft_creations (
+      draft_id TEXT PRIMARY KEY NOT NULL REFERENCES sale_drafts(draft_id),
+      draft_version INTEGER NOT NULL,
+      hold_id TEXT NOT NULL UNIQUE REFERENCES holds(hold_id),
+      print_job_id TEXT NOT NULL REFERENCES print_jobs(job_id)
+    );
     CREATE TABLE IF NOT EXISTS hold_carryovers (
       carryover_id TEXT PRIMARY KEY, hold_id TEXT NOT NULL, from_business_session_id TEXT,
       to_business_session_id TEXT NOT NULL, carried_by TEXT NOT NULL, terminal_id TEXT NOT NULL,
@@ -29,6 +35,7 @@ export function applyHoldSchema(db: PosDatabase): void {
       FOREIGN KEY(hold_id) REFERENCES holds(hold_id)
     );
   `);
-  db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES (10,?) ON CONFLICT(version) DO NOTHING").run(new Date().toISOString());
-  db.prepare("INSERT INTO app_metadata(key,value) VALUES ('schema_version','10') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+  const now = new Date().toISOString();
+  db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES (10,?),(11,?) ON CONFLICT(version) DO NOTHING").run(now, now);
+  db.prepare("INSERT INTO app_metadata(key,value) VALUES ('schema_version','11') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
 }
