@@ -51,4 +51,9 @@ describe("printer alert (F-057)", () => {
     expect(printQueueBlockMessage(null)).toBeNull();
     expect(printQueueBlockMessage(undefined)).toBeNull();
   });
+
+  it("印刷結果の保存待ちは自動再試行を案内する (F-117)", () => {
+    const queue = { blocked: true, blockReason: "result_save_pending", jobId: "job-1", errorMessage: null, waitingJobs: 2 };
+    expect(printQueueBlockMessage(queue)).toBe("印刷結果の保存を再試行しています。保存でき次第、後続の印刷を続けます。");
+  });
 });

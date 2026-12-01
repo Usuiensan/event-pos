@@ -14,7 +14,7 @@ type Clock = () => Date;
 
 function transaction(db: PosDatabase, work: () => void): void {
   db.exec("BEGIN IMMEDIATE");
-  try { work(); db.exec("COMMIT"); } catch (error) { db.exec("ROLLBACK"); throw error; }
+  try { work(); db.exec("COMMIT"); } catch (error) { if (db.isTransaction) db.exec("ROLLBACK"); throw error; }
 }
 
 function headOperation(db: PosDatabase): Record<string, unknown> | undefined {
@@ -60,6 +60,7 @@ export class PersistentPrintQueue {
   private running: Promise<void> | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
+  private pendingResult: { jobId: string; attemptNo: number; save: () => void } | undefined;
 
   constructor(private readonly db: PosDatabase, private readonly host: PrinterHost, private readonly clock: Clock = () => new Date()) {
     recoverInterruptedPrintAttempts(db, clock().toISOString());
@@ -69,10 +70,17 @@ export class PersistentPrintQueue {
 
   trigger(): void {
     if (this.stopped || this.running) return;
-    this.running = this.drain().catch(() => undefined).finally(() => { this.running = undefined; });
+    this.running = this.drain().catch((error) => { console.error("印刷キューの処理に失敗しました", error); }).finally(() => { this.running = undefined; });
   }
 
   async waitForIdle(): Promise<void> { await this.running; }
+
+  getStatus(): PrintQueueStatus {
+    const status = getPrintQueueStatus(this.db);
+    const pending = this.pendingResult;
+    if (!pending) return status;
+    return { ...status, blocked: true, blockReason: "result_save_pending", jobId: pending.jobId, errorMessage: null };
+  }
 
   private async drain(): Promise<void> {
     while (!this.stopped) {
@@ -90,6 +98,7 @@ export class PersistentPrintQueue {
   }
 
   async runOnce(): Promise<QueueRunResult> {
+    if (this.pendingResult) return this.savePendingResult();
     const operation = headOperation(this.db); if (!operation) return "idle";
     if (operation.state === "sending") return "blocked";
     if (operation.block_reason === "device_fault") return "blocked";
@@ -116,6 +125,7 @@ export class PersistentPrintQueue {
       this.db.prepare("UPDATE print_jobs SET state='sending',delivery_certainty='not_sent',updated_at=?,error_message=NULL WHERE job_id=?").run(startedAt, job.jobId);
     });
     let hostCalled = false;
+    let outcome: PrinterDispatchResult | PrinterDispatchFailure;
     try {
       // 取り置き票は描画済みバイトを escpos_bytes 列にだけ持ち、payload には含まない。
       // Host の描画は payload.escposBase64 を必須とするため、送信時に保存済みバイト
@@ -128,30 +138,59 @@ export class PersistentPrintQueue {
         updateAttempt(this.db, job.jobId, attemptNo, { phase: "dispatch_started", adapterHash: compilerHash, writeHash: compilerHash });
       });
       hostCalled = true;
-      const result = await this.host.accept(sendingJob);
-      if (result.bytesSha256 !== compilerHash || result.payloadLength !== payloadLength || result.acceptedBytes !== payloadLength) {
-        return this.finishFailure(operation, job, attemptNo, { code: "SHORT_WRITE_OR_HASH_MISMATCH", message: "acceptedBytesまたはbytes hashが一致しません", acceptedBytes: result.acceptedBytes, notSentProven: false, retryable: false, deviceFault: false });
-      }
-      transaction(this.db, () => {
-        updateAttempt(this.db, job.jobId, attemptNo, { phase: "transport_accepted", acceptedBytes: result.acceptedBytes, result: "transport_accepted", transportEvidence: result.transportEvidence, statusObservation: result.statusObservation });
-      });
-      const endedAt = this.clock().toISOString();
-      transaction(this.db, () => {
-        updateAttempt(this.db, job.jobId, attemptNo, { phase: "postcheck_completed", endedAt, acceptedBytes: result.acceptedBytes, result: "completed" });
-        this.db.prepare("UPDATE printer_operations SET state='completed',updated_at=? WHERE operation_id=?").run(endedAt, String(operation.operation_id));
-        this.db.prepare("UPDATE print_jobs SET state='completed',delivery_certainty='accepted',completion_evidence=?,updated_at=?,error_message=NULL WHERE job_id=?").run(result.completionEvidence, endedAt, job.jobId);
-      });
-      return "processed";
+      outcome = await this.host.accept(sendingJob);
     } catch (error) {
       if (!hostCalled) {
-        return this.finishFailure(operation, job, attemptNo, {
+        outcome = {
           code: "PRINT_DISPATCH_PREPARATION_FAILED",
           message: "印刷送信前の処理に失敗しました",
           acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true,
-        });
+        };
+      } else {
+        outcome = error instanceof PrinterHostFailure ? error.failure : { code: "PRINTER_HOST_RESULT_UNKNOWN", message: error instanceof Error ? error.message : "PrinterHost応答が不明です", acceptedBytes: 0, notSentProven: false, retryable: false, deviceFault: false };
       }
-      const failure = error instanceof PrinterHostFailure ? error.failure : { code: "PRINTER_HOST_RESULT_UNKNOWN", message: error instanceof Error ? error.message : "PrinterHost応答が不明です", acceptedBytes: 0, notSentProven: false, retryable: false, deviceFault: false };
-      return this.finishFailure(operation, job, attemptNo, failure);
+    }
+
+    if (!("code" in outcome) && (outcome.bytesSha256 !== compilerHash || outcome.payloadLength !== payloadLength || outcome.acceptedBytes !== payloadLength)) {
+      outcome = {
+        code: "SHORT_WRITE_OR_HASH_MISMATCH", message: "acceptedBytesまたはbytes hashが一致しません",
+        acceptedBytes: outcome.acceptedBytes, notSentProven: false, retryable: false, deviceFault: false,
+        ...(outcome.transportEvidence ? { transportEvidence: outcome.transportEvidence } : {}),
+        ...(outcome.statusObservation ? { statusObservation: outcome.statusObservation } : {}),
+      };
+    }
+    const result = outcome;
+    this.pendingResult = {
+      jobId: job.jobId, attemptNo,
+      save: () => {
+        if ("code" in result) {
+          this.finishFailure(operation, job, attemptNo, result);
+          return;
+        }
+        transaction(this.db, () => {
+          updateAttempt(this.db, job.jobId, attemptNo, { phase: "transport_accepted", acceptedBytes: result.acceptedBytes, result: "transport_accepted", transportEvidence: result.transportEvidence, statusObservation: result.statusObservation });
+        });
+        const endedAt = this.clock().toISOString();
+        transaction(this.db, () => {
+          updateAttempt(this.db, job.jobId, attemptNo, { phase: "postcheck_completed", endedAt, acceptedBytes: result.acceptedBytes, result: "completed" });
+          this.db.prepare("UPDATE printer_operations SET state='completed',updated_at=? WHERE operation_id=?").run(endedAt, String(operation.operation_id));
+          this.db.prepare("UPDATE print_jobs SET state='completed',delivery_certainty='accepted',completion_evidence=?,updated_at=?,error_message=NULL WHERE job_id=?").run(result.completionEvidence, endedAt, job.jobId);
+        });
+      },
+    };
+    return this.savePendingResult();
+  }
+
+  private savePendingResult(): QueueRunResult {
+    const pending = this.pendingResult!;
+    try {
+      pending.save();
+      this.pendingResult = undefined;
+      return "processed";
+    } catch (error) {
+      console.error("印刷結果の保存に失敗しました", { jobId: pending.jobId, attemptNo: pending.attemptNo, error: error instanceof Error ? error.message : String(error) });
+      this.schedule(new Date(this.clock().getTime() + 1_000).toISOString());
+      return "blocked";
     }
   }
 
@@ -164,7 +203,7 @@ export class PersistentPrintQueue {
     return "processed";
   }
 
-  private finishFailure(operation: Record<string, unknown>, job: PrintJob, attemptNo: number, failure: PrinterDispatchFailure): QueueRunResult {
+  private finishFailure(operation: Record<string, unknown>, job: PrintJob, attemptNo: number, failure: PrinterDispatchFailure): void {
     const now = this.clock(); const endedAt = now.toISOString(); const maxAttempts = Number(operation.max_attempts ?? 4);
     const safeRetry = failure.retryable && failure.notSentProven && failure.acceptedBytes === 0 && !failure.deviceFault && attemptNo < maxAttempts;
     // 送信前の障害では、責任者が再開するまで先頭ジョブを保持する。
@@ -185,7 +224,6 @@ export class PersistentPrintQueue {
       }
     });
     if (safeRetry) this.schedule(availableAt);
-    return "processed";
   }
 
   resumeDeviceFault(actorId: string): boolean {

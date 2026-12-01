@@ -35,7 +35,7 @@ export function PrinterQueuePanel({ actorId }: { actorId: string }) {
       {blockMessage ? (
         <>
           <p className="printer-queue-blocked" role="alert">{blockMessage}</p>
-          <button type="button" disabled={resuming} onClick={resume}>印刷を再開</button>
+          {status?.queue.blockReason === "device_fault" && <button type="button" disabled={resuming} onClick={resume}>印刷を再開</button>}
         </>
       ) : (
         <p>{status ? `印刷キューは動作しています（待ち ${status.queue.waitingJobs} 件）。` : "プリンター状態を取得中…"}</p>
