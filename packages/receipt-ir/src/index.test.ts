@@ -23,4 +23,9 @@ describe("canonical receipt IR", () => {
     expect(canonicalizeReceiptDocument(parseCanonicalReceiptIr(source))).toBe(source);
     expect(() => parseCanonicalReceiptIr('!barcode {"format":"code128","height":96,"hri":"below","value":"日本語","width":3}\n')).toThrow("barcodeの引数が不正");
   });
+
+  it("EAN-13 barcodeをcanonical IRへ含める", () => {
+    const source = '!barcode {"format":"ean13","height":96,"hri":"below","value":"4901234567894","width":2}\n';
+    expect(canonicalizeReceiptDocument(parseCanonicalReceiptIr(source))).toBe(source);
+  });
 });

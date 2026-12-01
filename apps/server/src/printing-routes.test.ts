@@ -49,6 +49,21 @@ function counts(db: PosDatabase): Record<string, number> {
 }
 
 describe("receipt template and reprint routes", () => {
+  it("営業中の商品バーコードラベルを枚数分の既存印刷jobとして登録する", async () => {
+    const { app, db } = makeApp();
+    const eventId = "barcode-label-event";
+    const labelCatalog = { ...catalog, eventId, products: [{ productCode: "4901234567894", name: "ラベル商品", priceInclTax: 880, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: labelCatalog })).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, "2026-08-02", "register-1");
+    const response = await app.inject({ method: "POST", url: "/api/v1/product-barcode-labels", headers: { "x-pos-role": "operator", "x-pos-actor-id": "staff-001" }, payload: { eventId, productCode: "4901234567894", quantity: 3, terminalId: "register-1" } });
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ quantity: 3, barcodeFormat: "ean13", product: { productCode: "4901234567894", name: "ラベル商品", priceInclTax: 880 } });
+    const job = response.json().job;
+    expect(job.documentType).toBe("product-barcode-label");
+    expect(job.canonicalIr.match(/!barcode/g)).toHaveLength(3);
+    expect(db.prepare("SELECT state FROM printer_operations WHERE payload_ref=?").get(job.jobId)).toEqual({ state: "pending" });
+  });
+
   it("旧defaultだけを品番・返品バーコード付きの新defaultへ自動移行する", () => {
     const db = openDatabase();
     db.prepare("DELETE FROM receipt_templates").run();

@@ -88,4 +88,18 @@ describe("checkout API client", () => {
     await expect(checkoutApi.adjustInventory("event-1", "00000001", 7, "棚卸し")).resolves.toMatchObject({ remaining: 7 });
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/events/event-1/inventory/adjustments", expect.objectContaining({ method: "POST", body: JSON.stringify({ productCode: "00000001", newOnHand: 7, reason: "棚卸し" }) }));
   });
+
+  it("営業中の商品追加・訂正・取消を専用APIへ送る", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ product: { productCode: "2000000100008" }, canceled: true }) });
+    vi.stubGlobal("fetch", fetchMock);
+    const product = { name: "臨時商品", priceInclTax: 500, taxCategory: "inclusive_10" as const, ageCheck: "none" as const, tabId: "tab-1", inventory: { openingQuantity: null } };
+    await checkoutApi.addLiveProduct("event-1", product);
+    await checkoutApi.correctLiveProduct("event-1", "2000000100008", product);
+    await checkoutApi.cancelLiveProduct("event-1", "2000000100008");
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method, init?.body])).toEqual([
+      ["/api/v1/events/event-1/products", "POST", JSON.stringify({ product })],
+      ["/api/v1/events/event-1/products/2000000100008", "PATCH", JSON.stringify({ product })],
+      ["/api/v1/events/event-1/products/2000000100008", "DELETE", JSON.stringify({})],
+    ]);
+  });
 });

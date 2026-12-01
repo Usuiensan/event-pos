@@ -10,6 +10,8 @@ import { activateReceiptTemplate, createReceiptTemplateDraft, getReceiptTemplate
 import { createPrintJob } from "./db.js";
 import { AuthError, requireAuthActor } from "./auth.js";
 import { bytesSha256, ESCPOS_RENDERER_VERSION_ROTATE180 } from "@event-pos/escpos";
+import { receiptDocumentToEscPos } from "@event-pos/escpos";
+import { canonicalizeReceiptDocument, type ReceiptDocument } from "@event-pos/receipt-ir";
 
 type PhysicalOutcome = "printed" | "not_printed" | "indeterminate";
 type ReprintBody = { sourcePrintJobId: string; reason: string; physicalOutcome: PhysicalOutcome; riskAccepted: boolean; approval?: { approverId: string; approvedAt: string } };
@@ -86,6 +88,35 @@ export function registerPrintingRoutes(app: FastifyInstance, options: { database
     requireAuthActor(options.database, request, "manager", options.authRequired ?? false);
     if (options.authRequired && options.database.prepare("SELECT 1 FROM business_sessions WHERE state='open' LIMIT 1").get()) throw new AuthError(409, "CONFIGURATION_LOCKED", "営業中はレシート設定を変更できません");
   };
+  app.post<{ Body: { eventId?: string; productCode?: string; quantity?: number; terminalId?: string } }>("/api/v1/product-barcode-labels", async (request, reply) => {
+    try {
+      const actor = requireAuthActor(options.database, request, "operator", options.authRequired ?? false);
+      const eventId = request.body?.eventId ?? actor.eventId;
+      const productCode = request.body?.productCode?.trim() ?? "";
+      const requestedQuantity = request.body?.quantity ?? 0;
+      if (!eventId || !productCode || !Number.isSafeInteger(requestedQuantity) || requestedQuantity < 1 || requestedQuantity > 10) return error(reply, 400, "PRODUCT_BARCODE_LABEL_INPUT_INVALID", "商品と枚数（1〜10枚）を指定してください");
+      const quantity = requestedQuantity as number;
+      if (!options.database.prepare("SELECT 1 FROM business_sessions WHERE event_id=? AND state='open' LIMIT 1").get(eventId)) return error(reply, 409, "BUSINESS_SESSION_REQUIRED", "営業中のイベントで実行してください");
+      const catalogRecord = getCatalog(options.database, eventId);
+      const product = catalogRecord ? importEventCatalog(catalogRecord.catalogJson).products.find((candidate) => candidate.productCode === productCode) : undefined;
+      if (!product) return error(reply, 404, "PRODUCT_NOT_FOUND", "商品が見つかりません");
+      if (/^\d{13}$/.test(product.productCode)) {
+        const sum = product.productCode.slice(0, 12).split("").reduce((total, digit, index) => total + Number(digit) * (index % 2 === 0 ? 1 : 3), 0);
+        if ((10 - (sum % 10)) % 10 !== Number(product.productCode[12])) return error(reply, 422, "PRODUCT_BARCODE_INVALID", "13桁の商品コードのJANチェックデジットが不正です");
+      }
+      const format = /^\d{13}$/.test(product.productCode) ? "ean13" as const : "code128" as const;
+      const label: ReceiptDocument = { schemaVersion: 1, contentWidthDots: 384, physicalWidthDots: 416, nodes: [
+        { kind: "reset" }, { kind: "align", value: "center" }, { kind: "text", value: product.name }, { kind: "text", value: `${product.priceInclTax.toLocaleString("ja-JP")}円` },
+        { kind: "barcode", value: product.productCode, format, width: 2, height: 80, hri: "below" }, { kind: "feed", lines: 2 }, { kind: "cut", mode: "partial" },
+      ] };
+      const document: ReceiptDocument = { ...label, nodes: Array.from({ length: quantity }, () => label.nodes).flat() };
+      const bytes = receiptDocumentToEscPos(document);
+      const now = new Date().toISOString(); const jobId = uuidV7();
+      const job = createPrintJob(options.database, { jobId, transactionId: `product-barcode-label:${jobId}`, printerId: request.body?.terminalId ?? "receipt-1", documentType: "product-barcode-label", kind: "original", payload: { eventId, productCode: product.productCode, productName: product.name, priceInclTax: product.priceInclTax, quantity, barcodeFormat: format, canonicalIr: canonicalizeReceiptDocument(document), escposBase64: Buffer.from(bytes).toString("base64") }, createdAt: now, source: "event-pos", sourceEventId: eventId, rendererVersion: "product-barcode-label-v1", bytesSha256: bytesSha256(bytes), canonicalIr: canonicalizeReceiptDocument(document), expectedBytesLength: bytes.length });
+      options.queue?.trigger();
+      return reply.code(201).send({ job, product: { productCode: product.productCode, name: product.name, priceInclTax: product.priceInclTax }, quantity, barcodeFormat: format });
+    } catch (err) { return error(reply, err instanceof AuthError ? err.status : 422, err instanceof AuthError ? err.code : "PRODUCT_BARCODE_LABEL_FAILED", err instanceof Error ? err.message : "商品バーコード印刷に失敗しました"); }
+  });
   app.post<{ Body: { profile?: DrawerPulseProfile } }>("/api/v1/device-jobs/drawer", async (request, reply) => {
     if (!options.drawerEnabled) return error(reply, 409, "DRAWER_NOT_ACCEPTED", "ドロアー実機受入が完了するまで駆動できません");
     const manager = managerActorId(request, "DRAWER_MANAGER_REQUIRED");

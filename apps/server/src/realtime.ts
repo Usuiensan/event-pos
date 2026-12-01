@@ -15,6 +15,7 @@ export type RealtimeNotification =
   | { type: "audio-announcement.changed"; registerId: string; sequence: number }
   | { type: "age-confirmation.changed"; registerId: string; requestId: string }
   | { type: "business-state.changed"; eventId: string; businessSessionId: string }
+  | { type: "catalog.changed"; eventId: string }
   | { type: "register-state.changed"; registerId: string; businessSessionId: string };
 
 type Subscription = { socket: WebSocket; registerId: string; terminalId: string; role: "staff" | "customer"; connectedAt: number };

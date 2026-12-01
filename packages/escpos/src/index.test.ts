@@ -50,6 +50,13 @@ describe("pure ESC/POS renderer", () => {
     expect(() => encodeBarcode("2611011000001A", { type: "itf" })).toThrow("ITF");
   });
 
+  it("EAN-13バーコードを印字コマンドへ変換する", () => {
+    const bytes = encodeBarcode("4901234567894", { type: "ean13", width: 2, height: 96, hri: "below" });
+    expect(Array.from(bytes.slice(12, 16))).toEqual([0x1d, 0x6b, 67, 12]);
+    expect(Buffer.from(bytes.slice(16, 28)).toString("ascii")).toBe("490123456789");
+    expect(() => encodeBarcode("4901234567890", { type: "ean13" })).toThrow("EAN-13");
+  });
+
   it("384 dotsの内容幅と416 dotsの物理上限を別々に検証する", () => {
     expect(() => receiptDocumentToEscPos({ ...document, nodes: [{ kind: "image", assetId: "wide", widthDots: 384 }] }, [{ ...asset, assetId: "wide", widthDots: 416 }])).toThrow("寸法");
   });
