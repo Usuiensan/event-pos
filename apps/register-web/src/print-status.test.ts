@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { setImmediate } from "node:timers/promises";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it, vi } from "vitest";
 import type { PrinterStatusObservation } from "@event-pos/contracts";
+import type { PrintJobDto, TransactionDto } from "./checkout-api.js";
 import { formatPrintStatus, printQueueBlockMessage, printerAlert } from "./print-status.js";
 
 const job = { jobId: "job-1", transactionId: "tx-1" } as const;
@@ -14,6 +19,80 @@ describe("print status view", () => {
     expect(formatPrintStatus({ ...job, state: "completed", deliveryCertainty: "accepted" }).label).toBe("送信完了");
     expect(formatPrintStatus({ ...job, state: "retry_wait", deliveryCertainty: "not_sent" })).toEqual({ label: "再試行待ち", className: "retry" });
     expect(formatPrintStatus(null).label).toBe("印刷状態を取得中");
+  });
+
+  it("完了画面は再印刷を同じIDで追い、元ジョブや前の会計の遅着応答を反映しない (F-119)", async () => {
+    // 完了画面の effect を実行し、React の state 更新とタイマー、通信だけを置き換える。
+    const source = readFileSync(new URL("./main.tsx", import.meta.url), "utf8");
+    const effect = stripTypeScriptTypes(source.match(/  useEffect\(\(\) => \{\n    const transactionId = serverDraft\?\.completedTransactionId;[\s\S]*?\}, \[serverDraft\?\.completedTransactionId[^\]]*\]\);/)![0]);
+    type Completed = TransactionDto & { job: PrintJobDto | null };
+    let completed: Completed | null = null;
+    let tick = () => {};
+    let cleanup: (() => void) | undefined;
+    let dependencies: unknown[] = [];
+    const draftRef = { current: { completedTransactionId: String(job.transactionId) } };
+    const original = { ...job, state: "failed", deliveryCertainty: "unknown" } as const;
+    const reprint = { ...job, jobId: "reprint-1", state: "pending" } as const;
+    let resolveOriginal!: (job: PrintJobDto) => void;
+    let resolveReprint!: (job: PrintJobDto) => void;
+    const originalResponse = new Promise<PrintJobDto>((resolve) => { resolveOriginal = resolve; });
+    const lateReprintResponse = new Promise<PrintJobDto>((resolve) => { resolveReprint = resolve; });
+    const getPrintJob = vi.fn<(jobId: string) => Promise<PrintJobDto>>()
+      .mockResolvedValueOnce(original)
+      .mockReturnValueOnce(originalResponse)
+      .mockResolvedValueOnce({ ...reprint, state: "sending" })
+      .mockResolvedValueOnce({ ...reprint, state: "completed" })
+      .mockReturnValueOnce(lateReprintResponse);
+    const context = {
+      serverDraft: draftRef.current, draftRef, printJobId: undefined as string | undefined,
+      useEffect(run: () => (() => void) | undefined, next: unknown[]) {
+        if (next.length === dependencies.length && next.every((value, index) => value === dependencies[index])) return;
+        cleanup?.();
+        dependencies = next;
+        cleanup = run();
+      },
+      window: { setInterval: (callback: () => void) => { tick = callback; }, clearInterval: () => {} },
+      setCompletedTransaction(next: Completed | null | ((value: Completed | null) => Completed | null)) {
+        completed = typeof next === "function" ? next(completed) : next;
+      },
+      checkoutApi: {
+        getPrintJob,
+        getTransaction: async () => ({ transactionId: job.transactionId, publicReferenceDisplay: "00000-00000", printJob: { jobId: job.jobId } }),
+      },
+    };
+    const render = () => {
+      context.serverDraft = draftRef.current;
+      const current = completed?.transactionId === draftRef.current.completedTransactionId ? completed : null;
+      context.printJobId = current?.job?.jobId ?? current?.printJob?.jobId;
+      runInNewContext(effect, context);
+    };
+    const shownJob = () => completed?.job ?? null;
+
+    render();
+    await vi.waitFor(() => expect(completed).toMatchObject({ transactionId: job.transactionId }));
+    render();
+    await vi.waitFor(() => expect(shownJob()).toEqual(original));
+    render();
+    tick();
+    context.setCompletedTransaction((current) => ({ ...current!, job: reprint }));
+    expect(formatPrintStatus(shownJob()).label).toBe("待機");
+    resolveOriginal(original);
+    await setImmediate();
+    expect(shownJob()).toEqual(reprint);
+    render();
+    await vi.waitFor(() => expect(shownJob()).toMatchObject({ jobId: reprint.jobId, state: "sending" }));
+    expect(formatPrintStatus(shownJob()).label).toBe("送信中");
+    tick();
+    await vi.waitFor(() => expect(shownJob()).toMatchObject({ jobId: reprint.jobId, state: "completed" }));
+    expect(formatPrintStatus(shownJob()).label).toBe("送信完了");
+    tick();
+    draftRef.current = { completedTransactionId: "next-transaction" };
+    render();
+    resolveReprint({ ...reprint, state: "sending" });
+    await setImmediate();
+    expect(shownJob()).toMatchObject({ jobId: reprint.jobId, state: "completed" });
+    expect(getPrintJob.mock.calls.flat()).toEqual([job.jobId, job.jobId, reprint.jobId, reprint.jobId, reprint.jobId]);
+    cleanup?.();
   });
 });
 
