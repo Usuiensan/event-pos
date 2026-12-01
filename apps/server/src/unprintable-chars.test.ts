@@ -16,10 +16,10 @@ const staffMembers = [
   { responsibleNumber: "003", displayName: "管理者", role: "admin" },
 ];
 
-function makeCatalog(eventId: string, overrides: { productName?: string; departmentName?: string } = {}) {
+function makeCatalog(eventId: string, overrides: { productName?: string; productCode?: string; departmentName?: string } = {}) {
   return {
     eventId,
-    products: [{ productCode: "00000001", name: overrides.productName ?? "通常商品", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", departmentId: "001" }],
+    products: [{ productCode: overrides.productCode ?? "00000001", name: overrides.productName ?? "通常商品", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", departmentId: "001" }],
     departments: [{ departmentId: "001", code: "001", name: overrides.departmentName ?? "通常部門", settlementOwnerId: "001", enabled: true }],
     quickEntries: [],
     staffMembers,
@@ -66,6 +66,23 @@ describe("印字できない文字を含むカタログの保存拒否（F-070/F
     expect(response.json().message).toContain("customerWelcome.circleName");
     expect(response.json().message).toContain("🦊");
     expect((await app.inject("/api/v1/events/bad-circle-event/catalog")).statusCode).toBe(404);
+  });
+
+  it("商品コードに印字できない文字があるカタログは400で拒否され保存されない（F-126）", async () => {
+    const app = buildApp({ database: openDatabase() }); apps.push(app);
+    const response = await app.inject({ method: "PUT", url: "/api/v1/events/bad-code-event/catalog", payload: makeCatalog("bad-code-event", { productCode: "BOOK😀" }) });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().message).toContain("印字できない文字");
+    expect(response.json().message).toContain("products[0].productCode");
+    expect(response.json().message).toContain("😀");
+    expect((await app.inject("/api/v1/events/bad-code-event/catalog")).statusCode).toBe(404);
+  });
+
+  it("印字できる商品コードのカタログは保存できる（F-126）", async () => {
+    const app = buildApp({ database: openDatabase() }); apps.push(app);
+    const response = await app.inject({ method: "PUT", url: "/api/v1/events/good-code-event/catalog", payload: makeCatalog("good-code-event", { productCode: "BOOK123" }) });
+    expect(response.statusCode).toBe(200);
+    expect((await app.inject("/api/v1/events/good-code-event/catalog")).statusCode).toBe(200);
   });
 });
 
