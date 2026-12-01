@@ -90,6 +90,25 @@ describe("分割イベント設定", () => {
     await expect(buildCatalog(directory)).resolves.toMatchObject({ departments: [], products: [], productTabs: [], quickEntries: [], autoDiscountRules: [] });
   }, 30_000);
 
+  it("在庫管理外（openingQuantity null）をYAMLへ書き戻して再読込できる", async () => {
+    const directory = await copiedDemoFromWorktree();
+    const catalog = await buildCatalog(directory);
+    const targets = catalog.products.slice(0, 2);
+    targets[0]!.inventory = { openingQuantity: null };
+    targets[1]!.inventory = { openingQuantity: 0 };
+    catalog.products.push({ ...targets[0]!, productCode: "untracked-roundtrip-10", name: "期首10点商品", inventory: { openingQuantity: 10 } });
+    targets.push(catalog.products[catalog.products.length - 1]!);
+    await writeCatalog(directory, catalog);
+    const productFiles = (await readdir(join(directory, "products"))).filter((file) => /\.ya?ml$/i.test(file));
+    expect(productFiles.length).toBeGreaterThan(0);
+    const productsYaml = (await Promise.all(productFiles.map((file) => readFile(join(directory, "products", file), "utf8")))).join("\n");
+    expect(productsYaml).toContain("openingQuantity: null");
+    const reloaded = await buildCatalog(directory);
+    for (const target of targets) {
+      expect(reloaded.products.find((product) => product.productCode === target.productCode)?.inventory).toEqual(target.inventory);
+    }
+  }, 30_000);
+
   it("receiptNoteをYAMLへ書き戻して再読込できる", async () => {
     const directory = await copiedDemoFromWorktree();
     const catalog = await buildCatalog(directory);

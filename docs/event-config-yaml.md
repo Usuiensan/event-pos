@@ -35,6 +35,10 @@ Invoke-RestMethod -Method Post `
 
 営業セッション開局済みなら`409 business_already_open`で拒否する。再読み込み後、商品、担当者、値引き、顧客画面を確認して開局する。
 
+## 商品の在庫管理
+
+商品YAMLの `inventory.openingQuantity` は `null` が在庫管理外、`0` が在庫管理対象で期首0点。正の整数はその期首数量で在庫管理する。管理設定の保存でタブ名だけを変えても、在庫管理外の商品は `null` のまま変わらない。
+
 ## 旧JSONとの移行
 
 既存JSONインポート/API更新は互換性のため当面維持する。新規・更新は分割YAMLを編集し、`validate`・`build`後に再読み込みまたは既存JSON更新APIへ投入する。CSVは将来の商品基本情報入力として追加可能だが、値引きとクイック登録はYAMLに残す。
