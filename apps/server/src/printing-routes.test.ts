@@ -188,6 +188,35 @@ describe("receipt template and reprint routes", () => {
     expect(db.prepare("SELECT COUNT(*) AS count FROM print_jobs WHERE kind='reprint'").get()).toEqual({ count: 0 });
   });
 
+  it("同じ元ジョブの再印刷は進行中の1件に限る (F-119)", async () => {
+    const { app, db } = makeApp(); const sale = await finalizeSale(app);
+    db.prepare("UPDATE print_jobs SET state='failed', delivery_certainty='unknown' WHERE job_id=?").run(sale.printJobId);
+    const url = `/api/v1/transactions/${sale.transactionId}/reprints`;
+    const post = (actorId: string) => app.inject({
+      method: "POST", url, headers: { "x-pos-role": "manager", "x-pos-actor-id": actorId },
+      payload: {
+        sourcePrintJobId: sale.printJobId, reason: "紙面を確認", physicalOutcome: "indeterminate", riskAccepted: true,
+        approval: { approverId: actorId, approvedAt: "2026-08-02T06:00:00.000Z" },
+      },
+    });
+    const results = await Promise.all([post("manager-1"), post("manager-2")]);
+    expect(results.map((response) => response.statusCode).sort()).toEqual([201, 409]);
+    expect(results.find((response) => response.statusCode === 409)?.json().error.message).toContain("再印刷が処理中");
+    const jobId = results.find((response) => response.statusCode === 201)!.json().jobId;
+    for (const state of ["sending", "retry_wait"]) {
+      db.prepare("UPDATE print_jobs SET state=? WHERE job_id=?").run(state, jobId);
+      expect((await post("manager-2")).statusCode).toBe(409);
+    }
+    expect(db.prepare("SELECT job_id FROM print_jobs WHERE kind='reprint'").all()).toEqual([{ job_id: jobId }]);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM print_approvals WHERE subject_job_id=?").get(sale.printJobId)).toEqual({ count: 1 });
+    expect(db.prepare("SELECT entity_id FROM audit_log WHERE action='receipt_reprint'").all()).toEqual([{ entity_id: jobId }]);
+
+    completeSourceJob(db, jobId);
+    const next = await post("manager-2");
+    expect(next.statusCode, next.body).toBe(201);
+    expect(next.json()).toMatchObject({ reprintNo: 2, sourceJobId: sale.printJobId });
+  });
+
   it.each([
     ["0", "1", ESCPOS_RENDERER_VERSION],
     ["1", "0", ESCPOS_RENDERER_VERSION_ROTATE180],

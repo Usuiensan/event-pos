@@ -16,6 +16,10 @@ export function formatPrintStatus(job: PrintJobDto | null): PrintStatusView {
   } as const)[job.state];
 }
 
+export function isPrintJobInProgress(job: PrintJobDto | null): boolean {
+  return job?.state === "pending" || job?.state === "sending" || job?.state === "retry_wait";
+}
+
 export type PrinterAlert = { kind: "cover_open" | "paper_out"; message: string };
 
 // 実測できたプリンター異常だけをアラートにする。状態が未確認（unknown）の

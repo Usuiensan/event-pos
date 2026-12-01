@@ -809,7 +809,7 @@ export function getTransactionSnapshot(db: PosDatabase, transactionId: string): 
     payments: readTransactionPayments(db, transactionId).map((row) => ({ sequence: row.sequence, kind: row.kind, methodName: row.method_name_snapshot, amountYen: row.amount_yen, tenderedYen: row.tendered_yen, changeYen: row.change_yen, externalResult: row.external_result })),
     taxSummaries: readTransactionTaxes(db, transactionId),
     ageVerifications: db.prepare("SELECT minimum_age AS minimumAge,method,result,confirmer_id AS confirmerId,terminal_id AS terminalId,verified_at AS verifiedAt FROM age_verifications WHERE transaction_id=?").all(transactionId),
-    printJob: db.prepare("SELECT job_id AS jobId,state,created_at AS createdAt FROM print_jobs WHERE transaction_id=? AND document_type='receipt'").get(transactionId),
+    printJob: db.prepare("SELECT job_id AS jobId,state,created_at AS createdAt FROM print_jobs WHERE transaction_id=? AND document_type='receipt' AND kind='original'").get(transactionId),
   };
 }
 

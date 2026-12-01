@@ -32,27 +32,30 @@ function header(request: { headers: Record<string, string | string[] | undefined
 
 function insertReprint(db: PosDatabase, transactionId: string, body: ReprintBody, executorId: string): PrintJob {
   if (!body?.sourcePrintJobId || !body.reason?.trim() || !["printed", "not_printed", "indeterminate"].includes(body.physicalOutcome) || typeof body.riskAccepted !== "boolean") throw new Error("REPRINT_INPUT_REQUIRED");
-  const sourceRow = db.prepare("SELECT * FROM print_jobs WHERE job_id=? AND transaction_id=?").get(body.sourcePrintJobId, transactionId) as Record<string, unknown> | undefined;
-  if (!sourceRow || !sourceRow.receipt_snapshot_json || !sourceRow.template_key || !sourceRow.template_version) throw new Error("SOURCE_PRINT_JOB_NOT_FOUND");
-  // 元ジョブがまだ印字される可能性がある間は再印刷を受け付けない（復旧後に元と再印刷が両方出る二重印字の防止）。
-  if (["pending", "sending", "retry_wait"].includes(String(sourceRow.state))) throw new Error("SOURCE_PRINT_JOB_IN_PROGRESS");
-  const requiresRiskApproval = body.physicalOutcome === "printed" || body.physicalOutcome === "indeterminate";
-  if (requiresRiskApproval && (!body.riskAccepted || !body.approval?.approverId || !body.approval.approvedAt)) throw new Error("REPRINT_RISK_APPROVAL_REQUIRED");
-  const sourceSnapshot = JSON.parse(String(sourceRow.receipt_snapshot_json)) as ReceiptSnapshot;
-  const reprintNo = Number((db.prepare("SELECT COALESCE(MAX(reprint_no),0)+1 AS next FROM print_jobs WHERE transaction_id=?").get(transactionId) as { next: number }).next);
-  const transaction = db.prepare("SELECT event_id FROM transactions WHERE transaction_id=?").get(transactionId) as { event_id?: string } | undefined;
-  const catalogRecord = transaction?.event_id ? getCatalog(db, transaction.event_id) : undefined;
-  const catalog = catalogRecord ? importEventCatalog(catalogRecord.catalogJson) : undefined;
-  const snapshot: ReceiptSnapshot = { ...sourceSnapshot, isReprint: true, reprintLabel: catalog?.receiptSettings?.commonText?.reprintLabel ?? "再印刷", reprintNo, originalReceiptNumber: sourceSnapshot.publicReference };
-  // 再印刷は元ジョブと同じ向きで描画する（F-086）。回転設定の変更は
-  // renderer_version の差異として扱わない。未知の描画版は従来どおり拒否する。
-  const sourceRotate180 = String(sourceRow.renderer_version) === ESCPOS_RENDERER_VERSION_ROTATE180;
-  const artifacts = renderReceipt(db, snapshot, { templateKey: String(sourceRow.template_key), version: Number(sourceRow.template_version) }, { rotate180: sourceRotate180 });
-  const assetManifest = JSON.stringify(artifacts.assets.map(({ rasterBase64: _raster, mime: _mime, ...asset }) => asset));
-  if (artifacts.templateSourceSha256 !== sourceRow.template_source_sha256 || assetManifest !== sourceRow.asset_manifest_json || artifacts.rendererVersion !== sourceRow.renderer_version || artifacts.fontId !== sourceRow.font_id || artifacts.fontVersion !== sourceRow.font_version || artifacts.fontSha256 !== sourceRow.font_sha256 || artifacts.finishingPolicyId !== sourceRow.finishing_policy_id || artifacts.finishingPolicyVersion !== sourceRow.finishing_policy_version) throw new Error("SOURCE_VERSION_MISMATCH");
-  const jobId = uuidV7(); const operationId = uuidV7(); const approvalId = body.approval ? uuidV7() : null; const now = new Date().toISOString(); const selfApproved = body.approval?.approverId === executorId;
   db.exec("BEGIN IMMEDIATE");
   try {
+    const sourceRow = db.prepare("SELECT * FROM print_jobs WHERE job_id=? AND transaction_id=?").get(body.sourcePrintJobId, transactionId) as Record<string, unknown> | undefined;
+    if (!sourceRow || !sourceRow.receipt_snapshot_json || !sourceRow.template_key || !sourceRow.template_version) throw new Error("SOURCE_PRINT_JOB_NOT_FOUND");
+    // 元ジョブがまだ印字される可能性がある間は再印刷を受け付けない（復旧後に元と再印刷が両方出る二重印字の防止）。
+    if (["pending", "sending", "retry_wait"].includes(String(sourceRow.state))) throw new Error("SOURCE_PRINT_JOB_IN_PROGRESS");
+    if (db.prepare("SELECT 1 FROM print_jobs WHERE transaction_id=? AND source_job_id=? AND kind='reprint' AND state IN ('pending','sending','retry_wait') LIMIT 1").get(transactionId, body.sourcePrintJobId)) {
+      throw new Error("REPRINT_IN_PROGRESS");
+    }
+    const requiresRiskApproval = body.physicalOutcome === "printed" || body.physicalOutcome === "indeterminate";
+    if (requiresRiskApproval && (!body.riskAccepted || !body.approval?.approverId || !body.approval.approvedAt)) throw new Error("REPRINT_RISK_APPROVAL_REQUIRED");
+    const sourceSnapshot = JSON.parse(String(sourceRow.receipt_snapshot_json)) as ReceiptSnapshot;
+    const reprintNo = Number((db.prepare("SELECT COALESCE(MAX(reprint_no),0)+1 AS next FROM print_jobs WHERE transaction_id=?").get(transactionId) as { next: number }).next);
+    const transaction = db.prepare("SELECT event_id FROM transactions WHERE transaction_id=?").get(transactionId) as { event_id?: string } | undefined;
+    const catalogRecord = transaction?.event_id ? getCatalog(db, transaction.event_id) : undefined;
+    const catalog = catalogRecord ? importEventCatalog(catalogRecord.catalogJson) : undefined;
+    const snapshot: ReceiptSnapshot = { ...sourceSnapshot, isReprint: true, reprintLabel: catalog?.receiptSettings?.commonText?.reprintLabel ?? "再印刷", reprintNo, originalReceiptNumber: sourceSnapshot.publicReference };
+    // 再印刷は元ジョブと同じ向きで描画する（F-086）。回転設定の変更は
+    // renderer_version の差異として扱わない。未知の描画版は従来どおり拒否する。
+    const sourceRotate180 = String(sourceRow.renderer_version) === ESCPOS_RENDERER_VERSION_ROTATE180;
+    const artifacts = renderReceipt(db, snapshot, { templateKey: String(sourceRow.template_key), version: Number(sourceRow.template_version) }, { rotate180: sourceRotate180 });
+    const assetManifest = JSON.stringify(artifacts.assets.map(({ rasterBase64: _raster, mime: _mime, ...asset }) => asset));
+    if (artifacts.templateSourceSha256 !== sourceRow.template_source_sha256 || assetManifest !== sourceRow.asset_manifest_json || artifacts.rendererVersion !== sourceRow.renderer_version || artifacts.fontId !== sourceRow.font_id || artifacts.fontVersion !== sourceRow.font_version || artifacts.fontSha256 !== sourceRow.font_sha256 || artifacts.finishingPolicyId !== sourceRow.finishing_policy_id || artifacts.finishingPolicyVersion !== sourceRow.finishing_policy_version) throw new Error("SOURCE_VERSION_MISMATCH");
+    const jobId = uuidV7(); const operationId = uuidV7(); const approvalId = body.approval ? uuidV7() : null; const now = new Date().toISOString(); const selfApproved = body.approval?.approverId === executorId;
     if (approvalId && body.approval) db.prepare("INSERT INTO print_approvals (approval_id,operation_type,subject_job_id,executor_id,approver_id,self_approved,risk_accepted,reason,approved_at,created_at) VALUES (?,'reprint',?,?,?,?,?,?,?,?)")
       .run(approvalId, body.sourcePrintJobId, executorId, body.approval.approverId, selfApproved ? 1 : 0, body.riskAccepted ? 1 : 0, body.reason.trim(), body.approval.approvedAt, now);
     db.prepare(`INSERT INTO print_jobs (job_id,operation_id,transaction_id,printer_id,document_type,kind,source_job_id,reprint_no,requested_by,reason_text,approval_id,source_physical_outcome,risk_accepted,self_approved,payload_json,created_at,state,updated_at,source,renderer_version,bytes_sha256,template_key,template_version,template_source_sha256,asset_manifest_json,font_id,font_version,font_sha256,finishing_policy_id,finishing_policy_version,receipt_snapshot_json,canonical_ir,ir_sha256,escpos_bytes,expected_bytes_length,delivery_certainty)
@@ -61,9 +64,10 @@ function insertReprint(db: PosDatabase, transactionId: string, body: ReprintBody
     const sequence = Number((db.prepare("SELECT COALESCE(MAX(sequence),0)+1 AS next FROM printer_operations").get() as { next: number }).next);
     db.prepare("INSERT INTO printer_operations (operation_id,sequence,kind,printer_id,payload_ref,state,available_at,attempt_count,max_attempts,created_at,updated_at) VALUES (?,?,'print','receipt-1',?,'pending',?,0,4,?,?)").run(operationId, sequence, jobId, now, now, now);
     db.prepare("INSERT INTO audit_log (action,entity_type,entity_id,detail_json,created_at) VALUES ('receipt_reprint','print_job',?,?,?)").run(jobId, JSON.stringify({ sourcePrintJobId: body.sourcePrintJobId, transactionId, reprintNo, executorId, approverId: body.approval?.approverId ?? null, self_approved: selfApproved, riskAccepted: body.riskAccepted, physicalOutcome: body.physicalOutcome, reason: body.reason.trim() }), now);
+    const job = getPrintJob(db, jobId)!;
     db.exec("COMMIT");
+    return job;
   } catch (err) { db.exec("ROLLBACK"); throw err; }
-  return getPrintJob(db, jobId)!;
 }
 
 export function registerPrintingRoutes(app: FastifyInstance, options: { database: PosDatabase; queue?: PersistentPrintQueue; printerStatus?: () => Promise<PrinterStatusObservation>; drawerEnabled?: boolean; authRequired?: boolean }): void {
@@ -165,7 +169,7 @@ export function registerPrintingRoutes(app: FastifyInstance, options: { database
     if ("failure" in manager) return error(reply, manager.failure.status, manager.failure.code, manager.failure.message);
     const executorId = manager.actorId;
     try { const job = insertReprint(options.database, request.params.transactionId, request.body, executorId); options.queue?.trigger(); return reply.code(201).send(job); }
-    catch (err) { const code = err instanceof Error ? err.message : "REPRINT_FAILED"; return error(reply, code.includes("NOT_FOUND") ? 404 : 409, code, ({ REPRINT_INPUT_REQUIRED: "再印刷の理由と実物結果が必要です", REPRINT_RISK_APPROVAL_REQUIRED: "二重印刷リスク承認と責任者承認が必要です", SOURCE_PRINT_JOB_IN_PROGRESS: "元の印刷が完了していないため、再印刷はまだ受け付けられません" } as Record<string, string>)[code] ?? code); }
+    catch (err) { const code = err instanceof Error ? err.message : "REPRINT_FAILED"; return error(reply, code.includes("NOT_FOUND") ? 404 : 409, code, ({ REPRINT_INPUT_REQUIRED: "再印刷の理由と実物結果が必要です", REPRINT_RISK_APPROVAL_REQUIRED: "二重印刷リスク承認と責任者承認が必要です", SOURCE_PRINT_JOB_IN_PROGRESS: "元の印刷が完了していないため、再印刷はまだ受け付けられません", REPRINT_IN_PROGRESS: "同じ元ジョブの再印刷が処理中です。完了後に印刷結果を確認してください" } as Record<string, string>)[code] ?? code); }
   });
   app.get("/api/v1/printer/status", async () => {
     const observation = options.printerStatus ? await options.printerStatus() : { observedAt: new Date().toISOString(), reachable: { support: "unknown" as const, reason: "PrinterHost未設定" }, online: { support: "unknown" as const, reason: "PrinterHost未設定" }, coverOpen: { support: "unknown" as const, reason: "PrinterHost未設定" }, drawerOpen: { support: "unknown" as const, reason: "PrinterHost未設定" }, paper: { support: "unknown" as const, reason: "PrinterHost未設定" }, error: { support: "unknown" as const, reason: "PrinterHost未設定" }, raw: null };
