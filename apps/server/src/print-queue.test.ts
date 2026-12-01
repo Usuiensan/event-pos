@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import Fastify from "fastify";
 import { bytesSha256 } from "@event-pos/escpos";
 import type { PrinterDispatchFailure, PrinterDispatchResult, PrintJob } from "@event-pos/contracts";
 import { buildPrinterHost } from "@event-pos/printer-host/app";
 import { FakeTransport, TransportSendError } from "@event-pos/printer-host/transport";
 import { createPrintJob, getPrintJob, openDatabase, type PosDatabase } from "./db.js";
 import { getPrintQueueStatus, PersistentPrintQueue, PrinterHostFailure } from "./print-queue.js";
+import { registerPrintingRoutes } from "./printing-routes.js";
 
 const databases: PosDatabase[] = [];
 const queues: PersistentPrintQueue[] = [];
@@ -168,6 +170,38 @@ describe("persistent print queue", () => {
       expect(calls).toBe(1);
       expect(getPrintJob(db, jobId)).toMatchObject({ state: "failed", deliveryCertainty: "unknown" });
     }
+  });
+
+  it("部分送信の結果保存を再試行し、先頭を再送せず後続へ進む (F-117)", async ({ onTestFinished }) => {
+    const db = database(); enqueueRaw(db, "head"); enqueueRaw(db, "tail");
+    db.exec(`CREATE TRIGGER fail_partial_result BEFORE UPDATE OF accepted_bytes ON print_attempts
+      WHEN NEW.accepted_bytes=2 BEGIN SELECT RAISE(ABORT, '送信結果の記録障害'); END`);
+    const order: string[] = [];
+    const queue = new PersistentPrintQueue(db, { accept: async (job) => {
+      order.push(job.jobId);
+      if (job.jobId === "head") throw failure({ code: "SHORT_WRITE", acceptedBytes: 2, notSentProven: false });
+      return accepted(job);
+    } }); queues.push(queue);
+    const attempt = () => db.prepare("SELECT accepted_bytes, result FROM print_attempts WHERE job_id='head'").get();
+    const app = Fastify();
+    onTestFinished(() => app.close());
+    registerPrintingRoutes(app, { database: db, queue });
+    const status = async () => (await app.inject({ method: "GET", url: "/api/v1/printer/status" })).json().queue;
+
+    queue.trigger();
+    await queue.waitForIdle();
+    expect(await status()).toMatchObject({ blocked: true, blockReason: "result_save_pending", jobId: "head", waitingJobs: 2 });
+    expect(getPrintJob(db, "head")?.state).toBe("sending");
+    expect(getPrintJob(db, "tail")?.state).toBe("pending");
+    expect(attempt()).toEqual({ accepted_bytes: null, result: null });
+    expect((await app.inject({ method: "POST", url: "/api/v1/printer/resume", payload: { actorId: "manager-1" } })).statusCode).toBe(409);
+
+    db.exec("DROP TRIGGER fail_partial_result");
+    await vi.waitFor(() => expect(getPrintJob(db, "tail")?.state).toBe("completed"), { timeout: 2_000 });
+    expect(attempt()).toEqual({ accepted_bytes: 2, result: "unknown" });
+    expect(getPrintJob(db, "head")).toMatchObject({ state: "failed", deliveryCertainty: "unknown" });
+    expect(order).toEqual(["head", "tail"]);
+    expect(await status()).toMatchObject({ blocked: false, waitingJobs: 0 });
   });
 
   it("device faultでheadを止め、責任者の再開操作後に同じjobを送る", async () => {
