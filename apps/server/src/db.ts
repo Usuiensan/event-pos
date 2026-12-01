@@ -228,6 +228,9 @@ export function reopenCashSession(db: PosDatabase, sessionId: string, reason: st
   try {
     db.prepare("INSERT INTO cash_session_actions (session_id, action, reason, actor_id, terminal_id, created_at) VALUES (?, 'reopen', ?, ?, ?, ?)").run(sessionId, reason, actorId ?? null, terminalId ?? null, now);
     db.prepare("UPDATE cash_sessions SET state = 'open' WHERE session_id = ?").run(sessionId);
+    // 精算前の年齢確認要求は再開時に顧客画面へ戻さない（F-127。F-100 の閉局時取消と同型）。
+    db.prepare(`UPDATE age_confirmation_requests SET state='canceled',responded_at=? WHERE state IN ('requested','acknowledged')
+      AND draft_id IN (SELECT d.draft_id FROM sale_drafts d WHERE d.cash_session_id=?)`).run(now, sessionId);
     db.prepare("INSERT INTO audit_log (event_id, action, entity_type, entity_id, detail_json, created_at) VALUES (?, 'reopen', 'cash_session', ?, ?, ?)").run(session.event_id, sessionId, JSON.stringify({ reason, actorId, terminalId }), now);
     db.exec("COMMIT;");
   } catch (error) { db.exec("ROLLBACK;"); throw error; }
