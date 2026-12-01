@@ -137,10 +137,17 @@ function code128DataBytes(value: string): number[] {
   return bytes;
 }
 
-export function encodeBarcode(value: string, options: { type?: "code128" | "itf"; width?: number; height?: number; hri?: "none" | "above" | "below" | "both" } = {}): Uint8Array {
+export function encodeBarcode(value: string, options: { type?: "code128" | "itf" | "ean13"; width?: number; height?: number; hri?: "none" | "above" | "below" | "both" } = {}): Uint8Array {
   const width = options.width ?? 3; const height = options.height ?? 96; const hri = options.hri ?? "below";
   if (!Number.isSafeInteger(width) || width < 2 || width > 6 || !Number.isSafeInteger(height) || height < 1 || height > 255) throw new EscPosError("barcode引数が範囲外です");
   const hriValue = { none: 0, above: 1, below: 2, both: 3 }[hri];
+  if (options.type === "ean13") {
+    if (!/^\d{13}$/.test(value)) throw new EscPosError("EAN-13データが不正です");
+    const checksum = value.slice(0, 12).split("").reduce((sum, digit, index) => sum + Number(digit) * (index % 2 === 0 ? 1 : 3), 0);
+    if ((10 - (checksum % 10)) % 10 !== Number(value[12])) throw new EscPosError("EAN-13チェックデジットが不正です");
+    const data = Uint8Array.from(Buffer.from(value.slice(0, 12), "ascii"));
+    return Uint8Array.from([ESC, 0x61, 1, GS, 0x48, hriValue, GS, 0x77, width, GS, 0x68, height, GS, 0x6b, 67, data.length, ...data, LF, ESC, 0x61, 0]);
+  }
   if (options.type === "itf") {
     if (!/^[0-9]+$/.test(value) || value.length % 2 !== 0 || value.length > 255) throw new EscPosError("ITFデータが不正です");
     const data = Uint8Array.from(Buffer.from(value, "ascii"));

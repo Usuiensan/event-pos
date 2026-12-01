@@ -49,7 +49,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
   const backupArtifactWorker = options.artifactRoot ? new BackupArtifactWorker(options.database, options.artifactRoot, options.backupArtifactFailureInjector, options.artifactMinimumFreeBytes) : undefined;
   app.register(websocket);
   registerBusinessRoutes(app, { database: options.database, authRequired: options.requireAuth ?? options.requireCashAuth ?? false, secureCookie: !!options.https, realtimeHub });
-  registerConfigManagementRoutes(app, { database: options.database, ...(options.eventConfigDirectory ? { configDirectory: options.eventConfigDirectory } : {}), ...(options.eventConfigRepository ? { configRepository: options.eventConfigRepository } : {}), authRequired: options.requireAuth ?? options.requireCashAuth ?? false });
+  registerConfigManagementRoutes(app, { database: options.database, ...(options.eventConfigDirectory ? { configDirectory: options.eventConfigDirectory } : {}), ...(options.eventConfigRepository ? { configRepository: options.eventConfigRepository } : {}), authRequired: options.requireAuth ?? options.requireCashAuth ?? false, realtimeHub });
   app.register(async (realtimeApp) => registerRealtimeRoutes(realtimeApp, options.database, realtimeHub, options.requireAuth ?? false));
   let latestEmergencyAlert: EmergencyAlert | null = null;
   app.addHook("onClose", async () => { await printQueue?.stop(); await backupArtifactWorker?.stop(); options.database.close(); });

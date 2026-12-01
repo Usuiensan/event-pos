@@ -40,6 +40,7 @@ export type FinalizeResult = { transactionId: string; draftId: string; draftVers
 export type PrintJobDto = { jobId: string; transactionId: string; state: "pending" | "sending" | "completed" | "failed" | "retry_wait" | "canceled"; deliveryCertainty?: "not_sent" | "accepted" | "unknown"; errorMessage?: string; reprintNo?: number };
 export type PrintQueueStatusDto = { blocked: boolean; blockReason: string | null; jobId: string | null; errorMessage: string | null; waitingJobs: number };
 export type PrinterStatusDto = { printerId: string; observation: PrinterStatusObservation; queue: PrintQueueStatusDto; drawerEnabled: boolean };
+export type ProductBarcodeLabelResult = { job: PrintJobDto; product: { productCode: string; name: string; priceInclTax: number }; quantity: number; barcodeFormat: "ean13" | "code128" };
 export type ConnectionGuideDto = { host: string; port: number; lanPublished: boolean; addresses: string[]; urls: Array<{ address: string; registerUrl: string; customerUrl: string }>; wifi: { ssid: string; password: string } };
 export type TransactionDto = { transactionId: string; publicReferenceDisplay: string; printJob?: { jobId: string; state: string; createdAt: string } };
 export type BackupArtifactDto = {
@@ -89,6 +90,7 @@ export type CustomerDisplayStatus = {
 export type AudioSettingsDto = { tapVolume: number; errorVolume: number; systemErrorVolume: number; speechVolume: number; speakerId: number; version: number; updatedAt: string };
 export type AudioAnnouncement = { sequence: number; announcementId: string; text: string; createdAt: string };
 export type UnregisteredProductDto = { productCode: string; name: string; priceInclTax: number; taxRate: 0 | 8 | 10; scanCount: number; firstScannedAt: string; lastScannedAt: string; lastActorId: string };
+export type LiveProductInput = { productCode?: string; name: string; priceInclTax: number; taxCategory: TaxCategory; ageCheck: "none" | "18" | "20"; tabId: string; inventory: { openingQuantity: number | null } };
 export type ReceiptAssetDescriptor = { assetId: string; version: number; sha256: string; mime: "application/x-event-pos-mono-raster"; widthDots: number; heightDots: number; rasterBase64: string };
 export type InventoryProductDto = { productCode: string; tracked: boolean; openingQuantity: number | null; remaining: number | null; reserved: number | null; available: number | null };
 export type ParkedDraftDto = { draftId: string; parkReference: string; parkReferenceDisplay: string; createdAt: string; lineCount: number; totalYen: number };
@@ -131,6 +133,9 @@ export const checkoutApi = {
   getIsbnProduct: (code: string) => request<{ info: import("@event-pos/contracts").IsbnProductInfo }>(`/api/v1/isbn/${encodeURIComponent(code)}`),
   lookupProduct: (eventId: string, code: string) => request<ProductLookupResult>(`/api/v1/events/${encodeURIComponent(eventId)}/product-lookup/${encodeURIComponent(code)}`),
   getUnregisteredProducts: (eventId: string) => request<{ products: UnregisteredProductDto[] }>(`/api/v1/events/${encodeURIComponent(eventId)}/unregistered-products`),
+  addLiveProduct: (eventId: string, product: LiveProductInput) => request<{ product: unknown }>(`/api/v1/events/${encodeURIComponent(eventId)}/products`, { method: "POST", body: body({ product }) }),
+  correctLiveProduct: (eventId: string, productCode: string, product: LiveProductInput) => request<{ product: unknown }>(`/api/v1/events/${encodeURIComponent(eventId)}/products/${encodeURIComponent(productCode)}`, { method: "PATCH", body: body({ product }) }),
+  cancelLiveProduct: (eventId: string, productCode: string) => request<{ canceled: true }>(`/api/v1/events/${encodeURIComponent(eventId)}/products/${encodeURIComponent(productCode)}`, { method: "DELETE", body: body({}) }),
   getInventory: (eventId: string) => request<{ products: InventoryProductDto[] }>(`/api/v1/events/${encodeURIComponent(eventId)}/inventory`),
   adjustInventory: (eventId: string, productCode: string, newOnHand: number, reason: string) => request<InventoryProductDto>(`/api/v1/events/${encodeURIComponent(eventId)}/inventory/adjustments`, { method: "POST", body: body({ productCode, newOnHand, reason }) }),
   getJournal: (eventId: string, date: string) => request<{ date: string; transactions: JournalEntryDto[] }>(`/api/v1/events/${encodeURIComponent(eventId)}/journal?date=${encodeURIComponent(date)}`),
@@ -203,6 +208,7 @@ export const checkoutApi = {
   getBackupArtifacts: (eventId: string, businessDate: string, cashboxId: string, actorId: string) => request<{ artifacts: BackupArtifactDto[] }>(`/api/v1/backup-artifacts?eventId=${encodeURIComponent(eventId)}&businessDate=${encodeURIComponent(businessDate)}&cashboxId=${encodeURIComponent(cashboxId)}`, { headers: { "x-pos-role": "manager", "x-pos-actor-id": actorId } }),
   regenerateBackupArtifact: (artifactId: string, actorId: string, idempotencyKey: string) => request<BackupArtifactDto>(`/api/v1/backup-artifacts/${encodeURIComponent(artifactId)}/regenerate`, { method: "POST", headers: { "x-pos-role": "manager", "x-pos-actor-id": actorId, "idempotency-key": idempotencyKey }, body: body({}) }),
   openDrawer: (actorId: string) => request<PrintJobDto>("/api/v1/device-jobs/drawer", { method: "POST", headers: { "x-pos-role": "manager", "x-pos-actor-id": actorId } }),
+  createProductBarcodeLabels: (input: { eventId: string; productCode: string; quantity: number; terminalId: string }) => request<ProductBarcodeLabelResult>("/api/v1/product-barcode-labels", { method: "POST", body: body(input) }),
   getCustomerProjection: (registerId: string, terminalId = registerId, eventId?: string) => request<CustomerProjection>(`/api/v1/customer-displays/${encodeURIComponent(terminalId)}?registerId=${encodeURIComponent(registerId)}${eventId ? `&eventId=${encodeURIComponent(eventId)}` : ""}`),
   heartbeatCustomerDisplay: (terminalId: string, registerId: string) => request<void>(`/api/v1/customer-displays/${encodeURIComponent(terminalId)}/heartbeat`, { method: "POST", body: body({ registerId }) }),
   getCustomerDisplayStatus: (registerId: string, eventId?: string, signal: AbortSignal | null = null) => request<CustomerDisplayStatus>(`/api/v1/registers/${encodeURIComponent(registerId)}/customer-display-status${eventId ? `?eventId=${encodeURIComponent(eventId)}` : ""}`, { signal }),
