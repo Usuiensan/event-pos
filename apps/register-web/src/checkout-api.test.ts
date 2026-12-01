@@ -102,4 +102,11 @@ describe("checkout API client", () => {
       ["/api/v1/events/event-1/products/2000000100008", "DELETE", JSON.stringify({})],
     ]);
   });
+
+  it("営業中に追加した商品の一覧を取得する", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ products: [{ productCode: "DAY-001", editable: true }] }) });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(checkoutApi.getAddedInSessionProducts("event/1")).resolves.toEqual({ products: [{ productCode: "DAY-001", editable: true }] });
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/events/event%2F1/products/added-in-session", expect.anything());
+  });
 });

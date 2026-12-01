@@ -49,11 +49,15 @@ function addedProductForSession(db: PosDatabase, eventId: string, productCode: s
   return rows.some((row) => { try { return JSON.parse(row.detail_json).businessSessionId === businessSessionId; } catch { return false; } });
 }
 
-function assertUnsold(db: PosDatabase, eventId: string, productCode: string): void {
+function hasUnsoldState(db: PosDatabase, eventId: string, productCode: string): boolean {
   const sold = db.prepare("SELECT 1 FROM transaction_lines l JOIN transactions t ON t.transaction_id=l.transaction_id JOIN cash_sessions c ON c.session_id=t.session_id WHERE c.event_id=? AND l.product_code=? LIMIT 1").get(eventId, productCode);
   const draft = db.prepare("SELECT 1 FROM sale_draft_lines l JOIN sale_drafts d ON d.draft_id=l.draft_id JOIN event_products p ON p.product_id=l.product_id WHERE d.event_id=? AND p.product_code=? AND l.status='active' LIMIT 1").get(eventId, productCode);
   const hold = db.prepare("SELECT 1 FROM hold_lines l JOIN holds h ON h.hold_id=l.hold_id JOIN event_products p ON p.product_id=l.product_id WHERE h.event_id=? AND p.product_code=? AND h.state IN ('active','carried','claimed') LIMIT 1").get(eventId, productCode);
-  if (sold || draft || hold) throw new CheckoutError(409, "PRODUCT_ALREADY_USED", "販売済み、会計中、または取り置き中の商品は変更できません");
+  return !sold && !draft && !hold;
+}
+
+function assertUnsold(db: PosDatabase, eventId: string, productCode: string): void {
+  if (!hasUnsoldState(db, eventId, productCode)) throw new CheckoutError(409, "PRODUCT_ALREADY_USED", "販売済み、会計中、または取り置き中の商品は変更できません");
 }
 
 function productFromRequest(body: unknown, catalog: EventCatalog, existing?: ProductDefinition): ProductDefinition {
@@ -180,6 +184,24 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
       options.database.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'product_canceled','product',?,?,?)").run(verified.eventId, request.params.productCode, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, businessSessionId: session.businessSessionId }), new Date().toISOString());
       options.realtimeHub?.notifyAll({ type: "catalog.changed", eventId: verified.eventId });
       return { canceled: true, updatedAt: record.updatedAt, gitCommitId: commitId ?? null };
+    } catch (error) { return failure(reply, error); }
+  });
+
+  app.get<{ Params: { eventId: string } }>("/api/v1/events/:eventId/products/added-in-session", async (request, reply) => {
+    try {
+      const actor = requireAuthActor(options.database, request, "manager", options.authRequired);
+      if (options.authRequired && actor.eventId !== request.params.eventId) throw new Error("eventIdが一致しません");
+      const session = getOpenBusinessSession(options.database, request.params.eventId);
+      if (!session) return { products: [] };
+      const catalogRecord = getCatalog(options.database, request.params.eventId);
+      if (!catalogRecord) return reply.code(404).send({ error: { code: "CATALOG_NOT_FOUND", message: "設定が見つかりません", details: {}, requestId: request.id } });
+      const catalog = importEventCatalog(catalogRecord.catalogJson);
+      const addedCodes = new Set<string>();
+      const rows = options.database.prepare("SELECT entity_id, detail_json FROM audit_log WHERE event_id=? AND action='product_added' AND entity_type='product'").all(request.params.eventId) as Array<{ entity_id: string; detail_json: string }>;
+      for (const row of rows) {
+        try { if (JSON.parse(row.detail_json).businessSessionId === session.businessSessionId) addedCodes.add(row.entity_id); } catch { /* ignore malformed historical audit rows */ }
+      }
+      return { products: catalog.products.filter((product) => addedCodes.has(product.productCode)).map((product) => ({ productCode: product.productCode, editable: hasUnsoldState(options.database, request.params.eventId, product.productCode) })) };
     } catch (error) { return failure(reply, error); }
   });
 

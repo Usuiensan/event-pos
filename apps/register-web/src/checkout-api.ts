@@ -136,6 +136,7 @@ export const checkoutApi = {
   addLiveProduct: (eventId: string, product: LiveProductInput) => request<{ product: unknown }>(`/api/v1/events/${encodeURIComponent(eventId)}/products`, { method: "POST", body: body({ product }) }),
   correctLiveProduct: (eventId: string, productCode: string, product: LiveProductInput) => request<{ product: unknown }>(`/api/v1/events/${encodeURIComponent(eventId)}/products/${encodeURIComponent(productCode)}`, { method: "PATCH", body: body({ product }) }),
   cancelLiveProduct: (eventId: string, productCode: string) => request<{ canceled: true }>(`/api/v1/events/${encodeURIComponent(eventId)}/products/${encodeURIComponent(productCode)}`, { method: "DELETE", body: body({}) }),
+  getAddedInSessionProducts: (eventId: string) => request<{ products: Array<{ productCode: string; editable: boolean }> }>(`/api/v1/events/${encodeURIComponent(eventId)}/products/added-in-session`),
   getInventory: (eventId: string) => request<{ products: InventoryProductDto[] }>(`/api/v1/events/${encodeURIComponent(eventId)}/inventory`),
   adjustInventory: (eventId: string, productCode: string, newOnHand: number, reason: string) => request<InventoryProductDto>(`/api/v1/events/${encodeURIComponent(eventId)}/inventory/adjustments`, { method: "POST", body: body({ productCode, newOnHand, reason }) }),
   getJournal: (eventId: string, date: string) => request<{ date: string; transactions: JournalEntryDto[] }>(`/api/v1/events/${encodeURIComponent(eventId)}/journal?date=${encodeURIComponent(date)}`),
