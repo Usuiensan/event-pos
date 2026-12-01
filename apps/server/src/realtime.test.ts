@@ -303,4 +303,31 @@ describe("顧客画面realtime境界", () => {
     expect(unverified.statusCode).toBe(422);
     expect(unverified.json().error.code).toBe("AGE_VERIFICATION_REQUIRED");
   });
+
+  it.each(["requested", "acknowledged"])("精算したレジを再開しても精算前の年齢確認要求は顧客画面に戻らない（F-127）", async (state) => {
+    const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
+    const eventId = "realtime-age-reopen";
+    const catalogAge = { eventId, products: [{ productCode: "00000001", name: "年齢確認商品", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", ageCheck: "18" }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalogAge })).statusCode).toBe(200);
+    const cashSessionId = await openRegisterForTest(app, eventId, "2026-08-02", "register-1");
+    const draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId, staffId: "001", terminalId: "register-1", businessDate: "2026-08-02" } })).json();
+    const requested = await app.inject({ method: "POST", url: "/api/v1/registers/register-1/age-confirmation-requests", payload: { draftId: draft.draftId, minimumAge: 18 } });
+    expect(requested.statusCode).toBe(201);
+    const { requestId } = requested.json();
+    const answerYes = () => app.inject({ method: "POST", url: "/api/v1/customer-displays/customer-1/age-confirmations", payload: { registerId: "register-1", requestId, response: "yes" } });
+    if (state === "acknowledged") expect((await answerYes()).statusCode).toBe(201);
+    const statusUrl = `/api/v1/registers/register-1/customer-display-status?eventId=${eventId}`;
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toMatchObject({ requestId, draftId: draft.draftId, minimumAge: 18, state });
+    // 精算（空の下書きのため ACTIVE_DRAFTS_EXIST にならない）
+    const closing = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${encodeURIComponent(cashSessionId)}/checks/closing`, headers: { "idempotency-key": "realtime-age-reopen-close" }, payload: { counted: [], terminalId: "register-1" } });
+    expect(closing.statusCode).toBe(201);
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toBeNull();
+    // 再開
+    const reopened = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${encodeURIComponent(cashSessionId)}/reopen`, payload: { reason: "精算を訂正するため", terminalId: "register-1" } });
+    expect(reopened.statusCode).toBe(200);
+    expect(reopened.json().state).toBe("open");
+    // 再開後の要求は canceled で、requested には戻らない
+    expect(db.prepare("SELECT state FROM age_confirmation_requests WHERE request_id=?").get(requestId)).toEqual({ state: "canceled" });
+    expect((await app.inject(statusUrl)).json().ageConfirmation).toMatchObject({ requestId, draftId: draft.draftId, minimumAge: 18, state: "canceled" });
+  });
 });
