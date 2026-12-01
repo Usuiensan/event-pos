@@ -6,12 +6,135 @@ import { buildApp } from "./app.js";
 import type { SaleDraftDto } from "./checkout-store.js";
 import { openDatabase } from "./db.js";
 import { HttpPrinterHostClient } from "./printer-host-client.js";
-import { openRegisterForTest } from "./test-support.js";
+import { openRegisterForTest, signInForTest } from "./test-support.js";
 
 const apps: FastifyInstance[]=[];
 afterEach(async()=>{while(apps.length)await apps.pop()!.close();});
 const catalog={eventId:"hold-event",products:[{productCode:"00000001",name:"予約商品",priceInclTax:500,taxRate:10,taxCategory:"inclusive_10",saleState:"on_sale"}],quickEntries:[],staffMembers:[{responsibleNumber:"001",displayName:"担当",role:"operator"},{responsibleNumber:"002",displayName:"責任者",role:"manager"}]};
 const trackedCatalog={...catalog,products:[{...catalog.products[0],inventory:{openingQuantity:10}}]};
+
+async function prepareDraftForHold() {
+  const db = openDatabase();
+  const app = buildApp({ database: db });
+  apps.push(app);
+  const { eventId } = catalog;
+  const registerId = "register-1";
+  const businessDate = "2026-08-03";
+  const product = { ...catalog.products[0]!, inventory: { openingQuantity: 3 } };
+  const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: { ...catalog, products: [product] } });
+  expect(saved.statusCode).toBe(200);
+  await openRegisterForTest(app, eventId, businessDate, registerId);
+  const startDraft = async () => {
+    const empty = await app.inject({
+      method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`,
+      payload: { eventId, businessDate, terminalId: registerId, staffId: "001" },
+    });
+    expect(empty.statusCode).toBe(201);
+    const { draftId, version } = empty.json<SaleDraftDto>();
+    const added = await app.inject({
+      method: "POST", url: `/api/v1/sale-drafts/${draftId}/lines`,
+      headers: { "if-match": String(version) }, payload: { productCode: product.productCode, quantity: 1 },
+    });
+    expect(added.statusCode).toBe(201);
+    return added.json<SaleDraftDto>();
+  };
+  const submit = (draft: Pick<SaleDraftDto, "draftId" | "version">, register = registerId) => app.inject({
+    method: "POST", url: "/api/v1/holds",
+    payload: { eventId, registerId: register, terminalId: register, draftId: draft.draftId, version: draft.version },
+  });
+  const inventory = async () => (await app.inject({ url: `/api/v1/events/${eventId}/inventory` })).json().products;
+  const counts = () => db.prepare(`SELECT (SELECT count(*) FROM holds) AS holds,
+    (SELECT count(*) FROM print_jobs WHERE document_type='hold_ticket') AS tickets,
+    (SELECT count(*) FROM audit_log WHERE action='hold_created') AS audits`).get();
+  const readDraft = async (draftId: string) => (await app.inject({ url: `/api/v1/sale-drafts/${draftId}` })).json<SaleDraftDto>();
+  return { app, db, eventId, registerId, startDraft, submit, inventory, counts, readDraft };
+}
+
+describe("登録明細からの取り置き", () => {
+  it("同じ下書きと版の同時送信は受付番号と初回印刷ジョブを共有し、別の下書きは別番号になる", async () => {
+    const { app, counts, eventId, inventory, readDraft, startDraft, submit } = await prepareDraftForHold();
+    const draft = await startDraft();
+    const stale = await submit({ ...draft, version: draft.version - 1 });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe("DRAFT_VERSION_CONFLICT");
+
+    const [first, duplicate] = await Promise.all([submit(draft), submit(draft)]);
+    expect([first.statusCode, duplicate.statusCode]).toEqual([201, 201]);
+    const { holdId, publicReferenceDisplay, printJobId } = first.json();
+    expect(publicReferenceDisplay).toMatch(/^01000-/);
+    expect(printJobId).toBeTruthy();
+    expect(duplicate.json()).toMatchObject({ holdId, publicReferenceDisplay, printJobId });
+    expect(counts()).toEqual({ holds: 1, tickets: 1, audits: 1 });
+    expect(await inventory()).toMatchObject([{ remaining: 3, reserved: 1, available: 2 }]);
+    expect(await readDraft(draft.draftId)).toMatchObject({ state: "canceled", version: draft.version + 1 });
+    expect((await submit({ ...draft, version: draft.version + 1 })).statusCode).toBe(409);
+    expect((await submit(draft, "register-2")).statusCode).toBe(404);
+
+    const second = await submit(await startDraft());
+    expect(second.statusCode).toBe(201);
+    expect(second.json().publicReferenceDisplay).not.toBe(publicReferenceDisplay);
+    expect(await inventory()).toMatchObject([{ remaining: 3, reserved: 2, available: 1 }]);
+
+    const reprint = await app.inject({
+      method: "POST", url: `/api/v1/holds/${holdId}/reprint`, payload: { reason: "紙切れ" },
+    });
+    expect(reprint.statusCode).toBe(201);
+    expect(reprint.json().printJobId).not.toBe(printJobId);
+    const recovered = await submit(draft);
+    expect(recovered.statusCode).toBe(201);
+    expect(recovered.json()).toMatchObject({ holdId, publicReferenceDisplay, printJobId });
+    expect(counts()).toEqual({ holds: 2, tickets: 3, audits: 2 });
+    expect((await app.inject({ url: `/api/v1/holds/find?eventId=${eventId}&reference=${publicReferenceDisplay}` })).statusCode).toBe(200);
+  });
+
+  it("下書き中止後に顧客表示の更新が失敗すると、引当・採番・初回票・監査・下書き中止を取り消す", async () => {
+    const { db, counts, inventory, readDraft, startDraft, submit } = await prepareDraftForHold();
+    const draft = await startDraft();
+    db.exec(`CREATE TEMP TRIGGER fail_hold_projection BEFORE UPDATE ON customer_display_states
+      WHEN json_extract(NEW.public_projection_json,'$.state')='canceled'
+      BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END`);
+    expect((await submit(draft)).statusCode).toBe(500);
+    expect(counts()).toEqual({ holds: 0, tickets: 0, audits: 0 });
+    expect(await inventory()).toMatchObject([{ remaining: 3, reserved: 0, available: 3 }]);
+    expect(await readDraft(draft.draftId)).toMatchObject({ state: "editing", version: draft.version });
+
+    db.exec("DROP TRIGGER fail_hold_projection");
+    const retry = await submit(draft);
+    expect(retry.statusCode).toBe(201);
+    expect(retry.json().publicReferenceDisplay).toBe("01000-00011");
+  });
+
+  it("受取会計からの作成を拒否し、元の引当と下書きを維持する", async () => {
+    const { app, db, holdId, draft, balance } = await preparePickup();
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/holds",
+      payload: { eventId: catalog.eventId, registerId: "register-1", draftId: draft.draftId, version: draft.version },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe("HOLD_PICKUP_DRAFT");
+    expect(db.prepare("SELECT hold_id,state FROM holds").all()).toEqual([{ hold_id: holdId, state: "claimed" }]);
+    expect(balance()).toEqual({ on_hand: 10, reserved: 3 });
+    const current = await app.inject({ url: `/api/v1/sale-drafts/${draft.draftId}` });
+    expect(current.json()).toMatchObject({ state: "editing", version: draft.version });
+  });
+
+  it("下書き照合の前に認証とイベント・端末の範囲を確認する", async () => {
+    const app = buildApp({ database: openDatabase(), requireAuth: true });
+    apps.push(app);
+    const { eventId } = catalog;
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog })).statusCode).toBe(200);
+    const registerId = "register-1";
+    const headers = await signInForTest(app, { eventId, responsibleNumber: "001", terminalId: registerId });
+    const payload = { eventId, registerId, terminalId: registerId, draftId: "missing-draft", version: 1 };
+    const submit = (body: typeof payload, auth?: Record<string, string>) => app.inject({
+      method: "POST", url: "/api/v1/holds", payload: body, ...(auth ? { headers: auth } : {}),
+    });
+    expect((await submit(payload)).statusCode).toBe(401);
+    expect((await submit({ ...payload, eventId: "other-event" }, headers)).statusCode).toBe(403);
+    expect((await submit({ ...payload, terminalId: "register-2" }, headers)).statusCode).toBe(403);
+    expect((await submit(payload, headers)).statusCode).toBe(404);
+  });
+});
 
 async function preparePickup() {
   const db = openDatabase();

@@ -1,11 +1,16 @@
-import { CheckoutError, allocatePublicReference, uuidV7 } from "./checkout-store.js";
+import { CheckoutError, allocatePublicReference, getSaleDraft, immediate, markDraftCanceled, updateProjection, uuidV7 } from "./checkout-store.js";
+import { assertRegisterOpen } from "./business-store.js";
 import type { PosDatabase } from "./db.js";
 import { canonicalizeReceiptDocument, type ReceiptDocument } from "@event-pos/receipt-ir";
 import { bytesSha256, receiptDocumentToEscPos, DEFAULT_FINISHING_POLICY } from "@event-pos/escpos";
 import { formatJstDateTime } from "./time-format.js";
 import { receiptRenderOptions, receiptRendererVersion } from "./receipt-render-config.js";
 
-type HoldInput = { eventId: string; businessDate: string; sessionNo: number; businessSessionId?: string; actorId: string; terminalId: string; lines: Array<{ productCode: string; quantity: number }>; allowShortage?: boolean };
+type HoldLine = { productCode: string; quantity: number };
+type HoldInput = { eventId: string; registerId: string; actorId: string; terminalId: string } & (
+  | { sourceDraft: { draftId: string; version: number }; lines?: never; allowShortage?: never }
+  | { sourceDraft?: never; lines: HoldLine[]; allowShortage: boolean }
+);
 
 function createHoldTicket(db: PosDatabase, hold: { holdId: string; reference: string; display: string; terminalId: string; actorId: string; createdAt: string; lines: Array<{ name: string; quantity: number }> }, sourceJobId?: string): string {
   const barcode = `{BPS12${hold.reference}`; const document: ReceiptDocument = { schemaVersion: 1, contentWidthDots: 384, physicalWidthDots: 416, nodes: [{ kind: "reset" }, { kind: "align", value: "center" }, { kind: "emphasis", bold: true, underline: false, invert: false }, { kind: "text", value: "取り置き票" }, { kind: "emphasis", bold: false, underline: false, invert: false }, { kind: "barcode", value: barcode, width: 2, height: 96, hri: "below" }, { kind: "align", value: "left" }, { kind: "text", value: `受付番号 ${hold.display}` }, ...hold.lines.flatMap((line) => [{ kind: "row" as const, left: line.name, right: `${line.quantity}点` }]), { kind: "text", value: `作成 ${formatJstDateTime(hold.createdAt)}` }, { kind: "text", value: `担当 ${hold.actorId}` }, { kind: "feed", lines: 5 }, { kind: "cut", mode: "partial" }] };
@@ -18,13 +23,46 @@ function createHoldTicket(db: PosDatabase, hold: { holdId: string; reference: st
 }
 
 export function createHold(db: PosDatabase, input: HoldInput) {
-  if (!input.lines.length || !input.actorId || !input.terminalId) throw new CheckoutError(400, "HOLD_INPUT_INVALID", "取り置き担当者・端末・明細が必要です");
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const holdId = uuidV7(); const now = new Date().toISOString(); const reference = allocatePublicReference(db, input.eventId, input.businessDate, input.sessionNo);
+  return immediate(db, () => {
+    const source = input.sourceDraft;
+    let lines = input.lines ?? [];
+    let draft: { version: number; state: string; cash_session_id: string } | undefined;
+    if (source) {
+      draft = db.prepare(`SELECT version,state,cash_session_id FROM sale_drafts
+        WHERE draft_id=? AND event_id=? AND register_id=? AND terminal_id=?`)
+        .get(source.draftId, input.eventId, input.registerId, input.terminalId) as typeof draft;
+      if (!draft) throw new CheckoutError(404, "DRAFT_NOT_FOUND", "販売ドラフトが見つかりません");
+      const existing = db.prepare("SELECT draft_version,hold_id,print_job_id FROM hold_draft_creations WHERE draft_id=?")
+        .get(source.draftId) as { draft_version: number; hold_id: string; print_job_id: string } | undefined;
+      if (source.version !== (existing?.draft_version ?? draft.version)) {
+        throw new CheckoutError(409, "DRAFT_VERSION_CONFLICT", "登録明細が更新されました。明細を確認してから再実行してください");
+      }
+      if (existing) {
+        const hold = findHold(db, input.eventId, existing.hold_id)!;
+        return { hold: { ...hold, printJobId: existing.print_job_id }, draft: getSaleDraft(db, source.draftId), replayed: true };
+      }
+    }
+
+    const register = assertRegisterOpen(db, input.eventId, input.registerId);
+    if (source && draft) {
+      if (draft.cash_session_id !== register.cashSessionId) throw new CheckoutError(409, "BUSINESS_CLOSED", "この会計を開始した営業は終了しています");
+      if (draft.state !== "editing" || db.prepare("SELECT 1 FROM draft_payments WHERE draft_id=?").get(source.draftId)) {
+        throw new CheckoutError(409, "DRAFT_NOT_EDITABLE", "支払前の登録明細からのみ取り置きを作成できます");
+      }
+      if (db.prepare("SELECT 1 FROM holds WHERE claimed_draft_id=? AND state='claimed'").get(source.draftId)) {
+        throw new CheckoutError(409, "HOLD_PICKUP_DRAFT", "受取会計の登録明細は取り置きにできません");
+      }
+      lines = db.prepare(`SELECT p.product_code AS productCode,l.quantity
+        FROM sale_draft_lines l JOIN event_products p ON p.product_id=l.product_id
+        WHERE l.draft_id=? AND l.status='active' ORDER BY l.line_no`).all(source.draftId) as HoldLine[];
+      if (!lines.length) throw new CheckoutError(409, "HOLD_EMPTY", "取り置きにする商品がありません");
+    }
+    if (!lines.length || !input.actorId || !input.terminalId) throw new CheckoutError(400, "HOLD_INPUT_INVALID", "取り置き担当者・端末・明細が必要です");
+
+    const holdId = uuidV7(); const now = new Date().toISOString(); const reference = allocatePublicReference(db, input.eventId, register.businessDate, register.sessionNo);
     const stored: Array<{ productId: string; productCode: string; name: string; quantity: number; shortage: number }> = [];
     const claimedInCall = new Map<string, number>();
-    for (const requested of input.lines) {
+    for (const requested of lines) {
       if (!Number.isSafeInteger(requested.quantity) || requested.quantity < 1) throw new CheckoutError(400, "HOLD_QUANTITY_INVALID", "取り置き数は1以上の整数です");
       const product = db.prepare("SELECT product_id,product_code,name FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, requested.productCode) as { product_id: string; product_code: string; name: string } | undefined;
       if (!product) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
@@ -44,11 +82,18 @@ export function createHold(db: PosDatabase, input: HoldInput) {
       claimedInCall.set(product.product_id, alreadyClaimed + requested.quantity);
       stored.push({ productId: product.product_id, productCode: product.product_code, name: product.name, quantity: requested.quantity, shortage });
     }
-    db.prepare("INSERT INTO holds(hold_id,event_id,business_session_id,business_date,session_no,public_reference,public_reference_display,state,created_by,terminal_id,created_at) VALUES (?,?,?,?,?,?,?,'active',?,?,?)").run(holdId,input.eventId,input.businessSessionId ?? null,input.businessDate,input.sessionNo,reference.raw,reference.display,input.actorId,input.terminalId,now);
+    db.prepare("INSERT INTO holds(hold_id,event_id,business_session_id,business_date,session_no,public_reference,public_reference_display,state,created_by,terminal_id,created_at) VALUES (?,?,?,?,?,?,?,'active',?,?,?)").run(holdId,input.eventId,register.businessSessionId,register.businessDate,register.sessionNo,reference.raw,reference.display,input.actorId,input.terminalId,now);
     for (const line of stored) { db.prepare("INSERT INTO hold_lines(hold_line_id,hold_id,product_id,product_code,product_name,quantity,created_at) VALUES (?,?,?,?,?,?,?)").run(uuidV7(),holdId,line.productId,line.productCode,line.name,line.quantity,now); db.prepare("UPDATE inventory_balances SET reserved=reserved+?,version=version+1 WHERE event_id=? AND product_id=?").run(line.quantity,input.eventId,line.productId); }
     const printJobId = createHoldTicket(db,{holdId,reference:reference.raw,display:reference.display,terminalId:input.terminalId,actorId:input.actorId,createdAt:now,lines:stored}); db.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'hold_created','hold',?,?,?)").run(input.eventId,holdId,JSON.stringify({ actorId: input.actorId, terminalId: input.terminalId, allowShortage: !!input.allowShortage, lines: stored, printJobId }),now);
-    db.exec("COMMIT"); return { holdId, publicReference: reference.raw, publicReferenceDisplay: reference.display, state: "active" as const, lines: stored, printJobId };
-  } catch (error) { db.exec("ROLLBACK"); throw error; }
+    const hold = { holdId, publicReference: reference.raw, publicReferenceDisplay: reference.display, state: "active" as const, lines: stored, printJobId };
+    if (!source) return { hold, replayed: false };
+
+    db.prepare("INSERT INTO hold_draft_creations(draft_id,draft_version,hold_id,print_job_id) VALUES (?,?,?,?)")
+      .run(source.draftId, source.version, holdId, printJobId);
+    markDraftCanceled(db, source.draftId, source.version);
+    const canceledDraft = updateProjection(db, source.draftId);
+    return { hold: { ...findHold(db, input.eventId, holdId)!, printJobId }, draft: canceledDraft, replayed: false };
+  });
 }
 
 export function reprintHoldTicket(db: PosDatabase, holdId: string, actorId: string, terminalId: string, reason: string) { if (!reason.trim()) throw new CheckoutError(400,"HOLD_REPRINT_REASON_REQUIRED","再印刷理由が必要です"); db.exec("BEGIN IMMEDIATE"); try { const hold=db.prepare("SELECT * FROM holds WHERE hold_id=?").get(holdId) as Record<string, unknown> | undefined; if(!hold) throw new CheckoutError(404,"HOLD_NOT_FOUND","取り置きが見つかりません"); const lines=db.prepare("SELECT product_name,quantity FROM hold_lines WHERE hold_id=?").all(holdId) as Array<{product_name:string;quantity:number}>; const source=db.prepare("SELECT job_id FROM print_jobs WHERE transaction_id=? AND document_type='hold_ticket' ORDER BY created_at DESC LIMIT 1").get(`hold:${holdId}`) as {job_id:string}|undefined; const printJobId=createHoldTicket(db,{holdId,reference:String(hold.public_reference),display:String(hold.public_reference_display),terminalId,actorId,createdAt:new Date().toISOString(),lines:lines.map(line=>({name:line.product_name,quantity:line.quantity}))},source?.job_id); db.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'hold_reprint','hold',?,?,?)").run(String(hold.event_id),holdId,JSON.stringify({actorId,reason:reason.trim(),printJobId}),new Date().toISOString()); db.exec("COMMIT");return{holdId,printJobId}; }catch(error){db.exec("ROLLBACK");throw error;} }
