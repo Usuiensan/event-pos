@@ -23,6 +23,25 @@ describe("server-side sale calculation", () => {
     expect(sale.totalYen).toBe(305);
   });
 
+  it("allocates each bundle discount in full to distinct quantities on split lines (F-116)", () => {
+    const [a, b, c] = ["00000001", "00000002", "00000003"] as const;
+    const rules = [b, c].map((extra, i) => ({
+      id: `set-${i}`, label: `セット${i + 1}`, discountYen: 110 - i * 10,
+      requiredProducts: [{ productCode: a, quantity: 1 }, { productCode: extra, quantity: 1 }],
+    }));
+    const sale = calculateSale([
+      line({ lineId: "a1", lineNo: 1, priceInclTax: 100 }),
+      line({ lineId: "b", lineNo: 2, productCode: b, priceInclTax: 10 }),
+      line({ lineId: "a2", lineNo: 3, priceInclTax: 100 }),
+      line({ lineId: "c", lineNo: 4, productCode: c, priceInclTax: 10 }),
+    ], rules);
+    expect(sale).toMatchObject({ subtotalYen: 220, discountTotalYen: 210, totalYen: 10 });
+    expect(sale.discounts.map(({ amountYen, allocations }) => ({ amountYen, allocations }))).toEqual([
+      { amountYen: 110, allocations: [{ lineId: "a1", quantity: 1, amountYen: 100 }, { lineId: "b", quantity: 1, amountYen: 10 }] },
+      { amountYen: 100, allocations: [{ lineId: "a2", quantity: 1, amountYen: 91 }, { lineId: "c", quantity: 1, amountYen: 9 }] },
+    ]);
+  });
+
   it("allows a 100% manual discount after an automatic discount without going negative", () => {
     const rules = [{ id: "pair", label: "2個値引", requiredProducts: [{ productCode: "00000001", quantity: 2 }], discountYen: 20 }];
     const sale = calculateSale([line({ quantity: 2, manualDiscount: { kind: "rate", value: 100 } })], rules);

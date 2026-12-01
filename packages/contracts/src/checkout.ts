@@ -95,18 +95,21 @@ export function calculateSale(inputLines: readonly SaleCalculationLineInput[], r
   const lines: CalculatedSaleLine[] = activeInputs.map((line) => ({ ...line, grossYen: line.priceInclTax * line.quantity, discountYen: 0, taxYen: 0, netYen: line.priceInclTax * line.quantity }));
   const discounts: CalculatedDiscount[] = [];
   const quantities = lines.reduce((map, line) => map.set(line.productCode, (map.get(line.productCode) ?? 0) + line.quantity), new Map<string, number>());
+  const unallocatedQuantities = lines.map((line) => line.quantity);
 
   for (const applied of calculateAutoDiscounts(quantities, rules)) {
     const rule = rules.find((candidate) => candidate.id === applied.ruleId)!;
     const required = new Map(rule.requiredProducts.map((item) => [item.productCode, item.quantity * applied.applications]));
     const targets: WeightedTarget[] = [];
-    for (const line of lines) {
-      const remainingQuantity = required.get(line.productCode) ?? 0;
-      if (remainingQuantity <= 0) continue;
-      const quantity = Math.min(line.quantity, remainingQuantity);
-      required.set(line.productCode, remainingQuantity - quantity);
+    for (const [index, line] of lines.entries()) {
+      const needed = required.get(line.productCode) ?? 0;
+      const available = unallocatedQuantities[index]!;
+      const quantity = Math.min(available, needed);
+      if (quantity === 0) continue;
+      required.set(line.productCode, needed - quantity);
+      unallocatedQuantities[index] = available - quantity;
       const amount = line.priceInclTax * quantity;
-      targets.push({ lineId: line.lineId, weight: amount, capacity: line.netYen, quantity, tie: line.lineNo });
+      targets.push({ lineId: line.lineId, weight: amount, capacity: amount, quantity, tie: line.lineNo });
     }
     const allocations = allocateLargestRemainder(Math.min(applied.discountYen, targets.reduce((sum, target) => sum + target.capacity, 0)), targets);
     for (const allocation of allocations) {
