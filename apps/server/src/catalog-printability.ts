@@ -4,10 +4,12 @@ import { findCp932UnprintableChars } from "@event-pos/escpos";
 // 帳票へ印字されるカタログ項目に、プリンター（CP932）で印字できない文字が
 // 含まれていたら保存を拒否する。営業開始後に会計・精算が止まる事態を、
 // 開局前の保存時点で防ぐための検証（F-070 / F-071）。
+// 商品コードは標準レシートの品番として印字されるため対象にする（F-126）。
 // 既に保存済みのデータについては escpos 側の印字時置換が防御する。
 export function validateCatalogPrintability(catalog: EventCatalog): void {
   const targets: Array<{ field: string; value: string | undefined }> = [];
   catalog.products.forEach((product, index) => {
+    targets.push({ field: `products[${index}].productCode`, value: product.productCode });
     targets.push({ field: `products[${index}].name（商品コード ${product.productCode}）`, value: product.name });
     targets.push({ field: `products[${index}].receiptNote（商品コード ${product.productCode}）`, value: product.receiptNote });
   });
