@@ -696,13 +696,13 @@ export function finalizeSale(db: PosDatabase, draftId: string, version: number, 
       db.prepare("INSERT INTO inventory_movements (inventory_movement_id,event_id,product_id,type,quantity_delta,transaction_line_id,actor_id,created_at) VALUES (?,?,?,?,?,?,?,?)").run(movementId, String(row.event_id), source.productId, noCharge ? "distribution" : "sale", -line.quantity, transactionLineIds.get(line.lineId)!, String(row.staff_id), now);
       db.prepare("UPDATE inventory_balances SET on_hand=on_hand-?,version=version+1 WHERE event_id=? AND product_id=?").run(line.quantity, String(row.event_id), source.productId);
     }
-    // 会計で数量を減らしたり明細を取り消したりしても、引当は元の取り置き分を全数解除する。
+    // 会計明細を変更しても、取り置き作成時に引き当てた分を全数解除する。
     db.prepare(`UPDATE inventory_balances AS b
       SET reserved=b.reserved-pickup.quantity, version=b.version+1
       FROM (
         SELECT l.product_id, SUM(l.quantity) AS quantity
         FROM holds h JOIN hold_lines l ON l.hold_id=h.hold_id
-        WHERE h.claimed_draft_id=? AND h.state='claimed'
+        WHERE h.claimed_draft_id=? AND h.state='claimed' AND l.reserves_inventory=1
         GROUP BY l.product_id
       ) AS pickup
       WHERE b.event_id=? AND b.product_id=pickup.product_id`).run(draftId, String(row.event_id));
