@@ -432,6 +432,7 @@ export function claimHoldToDraft(db: PosDatabase, holdId: string, draftId: strin
     for (const line of lines) {
       const product = db.prepare("SELECT * FROM event_products WHERE product_id=? AND event_id=?").get(line.product_id, String(row.event_id)) as Record<string, unknown> | undefined;
       if (!product) throw new CheckoutError(409, "HOLD_PRODUCT_UNAVAILABLE", "取り置き商品の商品マスタが見つかりません");
+      if (product.sale_state !== "on_sale") throw new CheckoutError(409, "PRODUCT_OFF_SALE", "販売停止中の商品です", { productCode: String(product.product_code) });
       insertLine(db, draftId, product, Number(line.quantity), "hold", null, "{}", new Date().toISOString());
     }
     const changed = db.prepare("UPDATE holds SET state='claimed',claimed_draft_id=?,claimed_at=? WHERE hold_id=? AND state='active'").run(draftId, new Date().toISOString(), holdId);
