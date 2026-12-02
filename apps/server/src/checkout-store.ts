@@ -211,13 +211,14 @@ export function updateProjection(db: PosDatabase, draftId: string): SaleDraftDto
 }
 
 // 顧客表示の属する営業を識別する情報。現金セッションIDは営業ごとに変わるが
-// 辞書順では新旧が分からないため、営業日＋営業番号をゼロ埋めした順序文字列も付ける（F-087）。
+// 辞書順では新旧が分からないため、営業番号（ゼロ埋め）を主キーにした順序文字列も付ける（F-087）。
+// 営業日を主キーにすると、営業日が前へ戻る再開局で新しい営業が古いと判定される（F-131）。
 function sessionOrderFor(db: PosDatabase, cashSessionId: string): { cashSessionId: string; sessionOrder: string } | undefined {
   const row = db.prepare(`SELECT b.business_date AS businessDate, b.session_no AS sessionNo
     FROM cash_sessions c JOIN business_sessions b ON b.business_session_id=c.business_session_id
     WHERE c.session_id=?`).get(cashSessionId) as { businessDate: string; sessionNo: number } | undefined;
   if (!row) return undefined;
-  return { cashSessionId, sessionOrder: `${row.businessDate}:${String(row.sessionNo).padStart(6, "0")}` };
+  return { cashSessionId, sessionOrder: `${String(row.sessionNo).padStart(6, "0")}:${row.businessDate}` };
 }
 
 // まだ何も表示していない営業の空の射影。draftId は「顧客表示そのもの」を表す識別子で、

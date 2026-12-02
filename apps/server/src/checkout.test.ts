@@ -167,7 +167,7 @@ describe("durable checkout API", () => {
     expect(finalized.statusCode).toBe(201);
     const display = () => app.inject({ method: "GET", url: `/api/v1/customer-displays/customer-1?registerId=register-1&eventId=${catalog.eventId}` });
     const before = (await display()).json();
-    expect(before).toMatchObject({ draftId: draft.draftId, totals: { totalYen: 110 }, payment: { state: "completed" }, cashSessionId: firstCash, sessionOrder: "2026-08-02:000001" });
+    expect(before).toMatchObject({ draftId: draft.draftId, totals: { totalYen: 110 }, payment: { state: "completed" }, cashSessionId: firstCash, sessionOrder: "000001:2026-08-02" });
     const session = (await app.inject({ method: "GET", url: `/api/v1/business-sessions/current?eventId=${catalog.eventId}` })).json().session;
     expect((await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${firstCash}/checks/closing`, payload: { counted: [], terminalId: "register-1" } })).statusCode).toBe(201);
     expect((await app.inject({ method: "POST", url: `/api/v1/business-sessions/${session.businessSessionId}/close`, payload: { terminalId: "register-1" } })).statusCode).toBe(200);
@@ -176,11 +176,11 @@ describe("durable checkout API", () => {
     // 新しい営業で下書きを作る前は、前営業の完了会計ではなく空の射影を返す
     const empty = (await display()).json();
     expect(empty.draftId).not.toBe(draft.draftId);
-    expect(empty).toMatchObject({ version: 0, totals: { totalYen: 0 }, payment: { state: "waiting" }, cashSessionId: secondCash, sessionOrder: "2026-08-02:000002" });
+    expect(empty).toMatchObject({ version: 0, totals: { totalYen: 0 }, payment: { state: "waiting" }, cashSessionId: secondCash, sessionOrder: "000002:2026-08-02" });
     // 新しい営業の会計は新しい射影として返る
     const next = await addLine(app, await startDraft(app), "00000002", 1);
     const after = (await display()).json();
-    expect(after).toMatchObject({ draftId: next.draftId, totals: { totalYen: 108 }, cashSessionId: secondCash, sessionOrder: "2026-08-02:000002" });
+    expect(after).toMatchObject({ draftId: next.draftId, totals: { totalYen: 108 }, cashSessionId: secondCash, sessionOrder: "000002:2026-08-02" });
   });
 
 

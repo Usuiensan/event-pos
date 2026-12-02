@@ -63,13 +63,20 @@ describe("REST状態の巻き戻り防止", () => {
   });
 
   it("顧客projectionは営業の切り替えで基準をリセットし、遅れた前営業の応答を捨てる (F-087)", () => {
-    const first = { cashSessionId: "checkout:event:2026-08-02:register-1", sessionOrder: "2026-08-02:000001" };
-    const second = { cashSessionId: "checkout:event:2026-08-02:2:register-1", sessionOrder: "2026-08-02:000002" };
+    const first = { cashSessionId: "checkout:event:2026-08-02:register-1", sessionOrder: "000001:2026-08-02" };
+    const second = { cashSessionId: "checkout:event:2026-08-02:2:register-1", sessionOrder: "000002:2026-08-02" };
     expect(projectionSessionSwitch(null, first)).toBe("newer");
     expect(projectionSessionSwitch(first, first)).toBe("same");
     expect(projectionSessionSwitch(first, second)).toBe("newer");
     expect(projectionSessionSwitch(second, first)).toBe("older");
     expect(projectionSessionSwitch(first, {})).toBe("unknown");
     expect(projectionSessionSwitch(null, {})).toBe("unknown");
+  });
+
+  it("顧客projectionは営業日が前へ戻る再開局でも新しい営業を新しいと判定する (F-131)", () => {
+    const first = { cashSessionId: "checkout:event:2026-12-02:register-1", sessionOrder: "000001:2026-12-02" };
+    const second = { cashSessionId: "checkout:event:2026-12-01:2:register-1", sessionOrder: "000002:2026-12-01" };
+    expect(projectionSessionSwitch(first, second)).toBe("newer");
+    expect(projectionSessionSwitch(second, first)).toBe("older");
   });
 });
