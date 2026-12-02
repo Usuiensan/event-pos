@@ -3,11 +3,11 @@ import { promisify } from "node:util";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { buildCatalog, writeCatalog } from "@event-pos/catalog-config";
 import { exportEventCatalog, importEventCatalog, taxCategories, taxRateForCategory, type EventCatalog, type ProductDefinition, type TaxCategory } from "@event-pos/contracts";
-import { getCatalog, saveCatalog, type PosDatabase } from "./db.js";
+import { getCatalog, saveCatalog, saveCatalogInTransaction, type PosDatabase } from "./db.js";
 import { validateCatalogPrintability } from "./catalog-printability.js";
 import { assertStaffChangeKeepsAdmin, getOpenBusinessSession, synchronizeCatalogStaff } from "./business-store.js";
 import type { RealtimeHub } from "./realtime.js";
-import { CheckoutError } from "./checkout-store.js";
+import { CheckoutError, immediate } from "./checkout-store.js";
 import { AuthError, requireAuthActor } from "./auth.js";
 import { loadGs1CompanyPrefixRegistry } from "./gs1-registry.js";
 import { fetchIsdnProduct } from "./isdn.js";
@@ -20,6 +20,10 @@ export type ConfigManagementOptions = { database: PosDatabase; configDirectory?:
 
 function failure(reply: FastifyReply, error: unknown): unknown {
   if (error instanceof AuthError || error instanceof CheckoutError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, details: {}, requestId: reply.request.id } });
+  if (error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR") {
+    reply.log.error({ err: error }, "設定のSQLite保存に失敗しました");
+    return reply.code(500).send({ error: { code: "CONFIG_SAVE_FAILED", message: "設定を保存できません", details: {}, requestId: reply.request.id } });
+  }
   const message = error instanceof Error ? error.message : "設定を保存できません";
   const status = /営業中/.test(message) ? 409 : 400;
   return reply.code(status).send({ error: { code: "CONFIG_SAVE_FAILED", message, details: {}, requestId: reply.request.id } });
@@ -37,8 +41,8 @@ function inStoreJan(base: number): string {
   return `${body}${(10 - (sum % 10)) % 10}`;
 }
 
-function nextProductCode(catalog: EventCatalog): string {
-  const used = new Set(catalog.products.map((product) => product.productCode));
+function nextProductCode(db: PosDatabase, eventId: string): string {
+  const used = new Set(db.prepare("SELECT product_code FROM event_products WHERE event_id=?").all(eventId).map((row) => row.product_code));
   let base = 200_000_010_000;
   while (used.has(inStoreJan(base))) base += 1;
   return inStoreJan(base);
@@ -60,12 +64,12 @@ function assertUnsold(db: PosDatabase, eventId: string, productCode: string): vo
   if (!hasUnsoldState(db, eventId, productCode)) throw new CheckoutError(409, "PRODUCT_ALREADY_USED", "販売済み、会計中、または取り置き中の商品は変更できません");
 }
 
-function productFromRequest(body: unknown, catalog: EventCatalog, existing?: ProductDefinition): ProductDefinition {
+function productFromRequest(db: PosDatabase, body: unknown, catalog: EventCatalog, existing?: ProductDefinition): ProductDefinition {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new CheckoutError(400, "INVALID_PRODUCT", "商品情報が不正です");
   const value = body as Record<string, unknown>;
   if (existing && Object.prototype.hasOwnProperty.call(value, "productCode")) throw new CheckoutError(400, "PRODUCT_CODE_IMMUTABLE", "商品コードは変更できません");
   const source = existing ? { ...existing, ...value } : value;
-  const productCode = typeof source.productCode === "string" && source.productCode.trim() ? source.productCode : nextProductCode(catalog);
+  const productCode = typeof source.productCode === "string" && source.productCode.trim() ? source.productCode : nextProductCode(db, catalog.eventId);
   const ageCheck = source.ageCheck;
   const tabId = source.tabId;
   const inventory = source.inventory;
@@ -113,19 +117,24 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
       const current = getCatalog(options.database, request.params.eventId);
       if (!current) return reply.code(404).send({ error: { code: "CATALOG_NOT_FOUND", message: "設定が見つかりません", details: {}, requestId: request.id } });
       const catalog = importEventCatalog(current.catalogJson);
-      const product = productFromRequest(request.body?.product, catalog);
+      const product = productFromRequest(options.database, request.body?.product, catalog);
       if (catalog.products.some((item) => item.productCode === product.productCode)) throw new CheckoutError(409, "PRODUCT_CODE_EXISTS", "商品コードが重複しています");
       const next = { ...catalog, products: [...catalog.products, product] };
       validateCatalogPrintability(next);
       await writeCatalog(options.configDirectory, next);
       const verified = await buildCatalog(options.configDirectory);
+      const addedProduct = verified.products.find((item) => item.productCode === product.productCode);
+      if (!addedProduct || verified.eventId !== catalog.eventId) throw new Error("書き出した設定に追加商品が見つかりません");
       const commitId = options.configRepository ? await commitConfig(options.configRepository, options.configDirectory, actor.responsibleNumber) : undefined;
-      const record = saveCatalog(options.database, verified.eventId, exportEventCatalog(verified), "catalog_saved_after_product_add");
-      synchronizeCatalogStaff(options.database, verified);
-      const now = new Date().toISOString();
-      options.database.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'product_added','product',?,?,?)").run(verified.eventId, product.productCode, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, businessSessionId: session.businessSessionId, product }), now);
+      const record = immediate(options.database, () => {
+        // 取消済みコードの再追加は、追加監査とカタログを一緒に確定する。
+        options.database.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'product_added','product',?,?,?)").run(verified.eventId, product.productCode, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, businessSessionId: session.businessSessionId, product }), new Date().toISOString());
+        const saved = saveCatalogInTransaction(options.database, verified.eventId, exportEventCatalog(verified), "catalog_saved_after_product_add");
+        synchronizeCatalogStaff(options.database, verified);
+        return saved;
+      });
       options.realtimeHub?.notifyAll({ type: "catalog.changed", eventId: verified.eventId });
-      return reply.code(201).send({ product: verified.products.find((item) => item.productCode === product.productCode), updatedAt: record.updatedAt, gitCommitId: commitId ?? null });
+      return reply.code(201).send({ product: addedProduct, updatedAt: record.updatedAt, gitCommitId: commitId ?? null });
     } catch (error) { return failure(reply, error); }
   });
 
@@ -143,7 +152,7 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
       if (index < 0) return reply.code(404).send({ error: { code: "PRODUCT_NOT_FOUND", message: "商品が見つかりません", details: {}, requestId: request.id } });
       if (!addedProductForSession(options.database, request.params.eventId, request.params.productCode, session.businessSessionId)) throw new CheckoutError(409, "PRODUCT_NOT_ADDED_THIS_SESSION", "この営業中に追加した商品だけ訂正できます");
       assertUnsold(options.database, request.params.eventId, request.params.productCode);
-      const product = productFromRequest(request.body?.product, catalog, catalog.products[index]);
+      const product = productFromRequest(options.database, request.body?.product, catalog, catalog.products[index]);
       if (product.productCode !== request.params.productCode) throw new CheckoutError(400, "PRODUCT_CODE_IMMUTABLE", "商品コードは変更できません");
       const next = { ...catalog, products: catalog.products.map((item, itemIndex) => itemIndex === index ? product : item) };
       validateCatalogPrintability(next);
@@ -160,30 +169,35 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
 
   app.delete<{ Params: { eventId: string; productCode: string } }>("/api/v1/events/:eventId/products/:productCode", async (request, reply) => {
     try {
-      const actor = requireAuthActor(options.database, request, "manager", options.authRequired);
-      const session = getOpenBusinessSession(options.database, request.params.eventId);
+      const { database: db, configDirectory, configRepository } = options;
+      const { eventId, productCode } = request.params;
+      const actor = requireAuthActor(db, request, "manager", options.authRequired);
+      const session = getOpenBusinessSession(db, eventId);
       if (!session) throw new CheckoutError(409, "BUSINESS_NOT_OPEN", "営業中のみ未販売商品を取消できます");
-      if (!options.configDirectory) throw new Error("POS_EVENT_CONFIG_DIRが設定されていません");
-      if (options.authRequired && actor.eventId !== request.params.eventId) throw new Error("eventIdが一致しません");
-      const current = getCatalog(options.database, request.params.eventId);
+      if (!configDirectory) throw new Error("POS_EVENT_CONFIG_DIRが設定されていません");
+      if (options.authRequired && actor.eventId !== eventId) throw new Error("eventIdが一致しません");
+      const current = getCatalog(db, eventId);
       if (!current) return reply.code(404).send({ error: { code: "CATALOG_NOT_FOUND", message: "設定が見つかりません", details: {}, requestId: request.id } });
       const catalog = importEventCatalog(current.catalogJson);
-      if (!catalog.products.some((item) => item.productCode === request.params.productCode)) return reply.code(404).send({ error: { code: "PRODUCT_NOT_FOUND", message: "商品が見つかりません", details: {}, requestId: request.id } });
-      if (!addedProductForSession(options.database, request.params.eventId, request.params.productCode, session.businessSessionId)) throw new CheckoutError(409, "PRODUCT_NOT_ADDED_THIS_SESSION", "この営業中に追加した商品だけ取消できます");
-      assertUnsold(options.database, request.params.eventId, request.params.productCode);
-      const next = { ...catalog, products: catalog.products.filter((item) => item.productCode !== request.params.productCode) };
-      validateCatalogPrintability(next);
-      await writeCatalog(options.configDirectory, next);
-      const verified = await buildCatalog(options.configDirectory);
-      const commitId = options.configRepository ? await commitConfig(options.configRepository, options.configDirectory, actor.responsibleNumber) : undefined;
-      const record = saveCatalog(options.database, verified.eventId, exportEventCatalog(verified), "product_canceled");
-      const canceledProduct = options.database.prepare("SELECT product_id FROM event_products WHERE event_id=? AND product_code=?").get(request.params.eventId, request.params.productCode) as { product_id: string } | undefined;
-      if (canceledProduct) options.database.prepare("DELETE FROM inventory_balances WHERE event_id=? AND product_id=?").run(request.params.eventId, canceledProduct.product_id);
-      options.database.prepare("DELETE FROM event_products WHERE event_id=? AND product_code=?").run(request.params.eventId, request.params.productCode);
-      synchronizeCatalogStaff(options.database, verified);
-      options.database.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'product_canceled','product',?,?,?)").run(verified.eventId, request.params.productCode, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, businessSessionId: session.businessSessionId }), new Date().toISOString());
-      options.realtimeHub?.notifyAll({ type: "catalog.changed", eventId: verified.eventId });
-      return { canceled: true, updatedAt: record.updatedAt, gitCommitId: commitId ?? null };
+      if (!catalog.products.some((item) => item.productCode === productCode)) return reply.code(404).send({ error: { code: "PRODUCT_NOT_FOUND", message: "商品が見つかりません", details: {}, requestId: request.id } });
+      const next = { ...catalog, products: catalog.products.filter((item) => item.productCode !== productCode) };
+      const record = immediate(db, () => {
+        if (!addedProductForSession(db, eventId, productCode, session.businessSessionId)) throw new CheckoutError(409, "PRODUCT_NOT_ADDED_THIS_SESSION", "この営業中に追加した商品だけ取消できます");
+        assertUnsold(db, eventId, productCode);
+        const saved = saveCatalogInTransaction(db, eventId, exportEventCatalog(next), "product_canceled");
+        db.prepare("UPDATE event_products SET sale_state='off_sale', updated_at=? WHERE event_id=? AND product_code=?").run(saved.updatedAt, eventId, productCode);
+        db.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'product_canceled','product',?,?,?)").run(eventId, productCode, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, businessSessionId: session.businessSessionId }), saved.updatedAt);
+        return saved;
+      });
+      options.realtimeHub?.notifyAll({ type: "catalog.changed", eventId });
+      try {
+        await writeCatalog(configDirectory, next);
+        const commitId = configRepository ? await commitConfig(configRepository, configDirectory, actor.responsibleNumber) : undefined;
+        return { canceled: true, updatedAt: record.updatedAt, gitCommitId: commitId ?? null };
+      } catch (error) {
+        request.log.error({ err: error }, "商品取消のYAML・Git反映に失敗しました");
+        throw new CheckoutError(500, "CONFIG_SAVE_FAILED", "商品は販売停止になりました。YAMLまたはGitへの反映に失敗しました");
+      }
     } catch (error) { return failure(reply, error); }
   });
 
