@@ -202,6 +202,9 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     localStorage.setItem(key, created);
     return created;
   });
+  const [businessCloseStatus, setBusinessCloseStatus] = useState<"pending" | { error: string } | null>(null);
+  const businessCloseRequestRef = useRef<symbol | null>(null);
+  const lifecycleBusy = lifecycleLoading || businessCloseStatus === "pending";
   const showOperationError = (message: string) => { if (role === "staff") playOperationSound("error", audioSettings.errorVolume); setErrorModal({ kind: "operation", message }); };
   const showSystemError = (message: string, error?: unknown) => { if (role === "staff") playOperationSound("error", audioSettings.errorVolume); const report = createSystemErrorReport(message, error); setErrorModal(toPosSystemError(report, message)); void checkoutApi.saveErrorReport(report.errorId, report.content).catch(() => undefined); };
   const today = new Date();
@@ -296,6 +299,25 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     const draft = await checkoutApi.createDraft(`register-${registerNumber}`, { eventId: catalog.eventId, staffId, terminalId: `register-${registerNumber}`, businessDate: businessSession.businessDate, sessionNo: businessSession.sessionNo }); applyDraft(draft); return draft;
   };
   const errorMessage = (error: unknown) => error instanceof Error ? error.message : "会計サーバーとの通信に失敗しました";
+  const closeBusiness = (businessSessionId: string) => {
+    if (businessCloseRequestRef.current) return;
+    const request = Symbol();
+    businessCloseRequestRef.current = request;
+    setBusinessCloseStatus("pending");
+    setLifecycleError("");
+    void checkoutApi.closeBusinessSession(businessSessionId, terminalId)
+      .then((session) => {
+        if (businessCloseRequestRef.current !== request) return;
+        setBusinessSession((current) => current?.businessSessionId === businessSessionId ? session : current);
+        setBusinessCloseStatus(null);
+      })
+      .catch((error) => {
+        if (businessCloseRequestRef.current === request) setBusinessCloseStatus({ error: errorMessage(error) });
+      })
+      .finally(() => {
+        if (businessCloseRequestRef.current === request) businessCloseRequestRef.current = null;
+      });
+  };
   const runDraftMutation = (operation: (draft: CheckoutDraft) => Promise<CheckoutDraft>): Promise<CheckoutDraft | null> => {
     if (draftRef.current?.state === "completed") { showOperationError("この取引は会計済みです。対象の操作はできません。"); return Promise.resolve(null); }
     const run = draftMutationQueueRef.current.then(async () => { const current = await openDraft(); const next = await operation(current); applyDraft(next); return next; });
@@ -461,6 +483,10 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     refresh(); const timer = window.setInterval(refresh, 2_000);
     return () => { stopped = true; lifecycleRefreshRef.current = () => undefined; window.clearInterval(timer); };
   }, [authActor, catalog.eventId, registerId, role]);
+  useLayoutEffect(() => {
+    setBusinessCloseStatus(null);
+    return () => { businessCloseRequestRef.current = null; };
+  }, [authActor?.authSessionId, businessSession?.businessSessionId, businessSession?.state, catalog.eventId, catalogStatus, registerId, registerState?.session_id, registerState?.state]);
   useEffect(() => {
     if (!showBusinessMenu || role !== "staff" || signedInResponsibleNumber === "---") return;
     let stopped = false;
@@ -1041,8 +1067,10 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     <header className="lifecycle-header"><strong>ぽすりん</strong>{training && <span className="training-mode-badge">トレーニング</span>}<span>{catalog.eventId}</span><span>{registerId}</span><span className={serverOnline ? "status-online" : "status-offline"}>{serverOnline ? "サーバー接続" : "サーバー未接続"}</span><a className="lifecycle-top-link" href="/">トップページへ</a></header>
     {printerAlertBanner}
     <section className="lifecycle-card" aria-live="polite">
-      {authActor && (businessSession?.state === "closed" ? <><p className="lifecycle-kicker">営業終了</p><h1>精算が全レジで終了しました。お疲れ様でした。気をつけてお帰りください</h1><p>責任者のサインオン状態は失効しました。この画面を閉じるか、次の営業で改めてサインオンしてください。</p></> : !businessSession ? <><p className="lifecycle-kicker">未開局</p><h1>営業全体が未開局です</h1><p>{authActor.displayName}（{authActor.role}）でサインオン中です。営業日を確認して開局してください。</p><button disabled={lifecycleLoading} onClick={() => { setLifecycleLoading(true); void checkoutApi.openBusinessSession(catalog.eventId, localBusinessDate(), registerId).then((session) => { setBusinessSession(session); setLifecycleError(""); }).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false)); }}>営業全体を開局する</button></> : !registerState ? <><p className="lifecycle-kicker">営業全体開局済み</p><h1>レジの準備を開始してください</h1><p>営業セッション {businessSession.sessionNo}／営業日 {businessSession.businessDate}</p><button disabled={lifecycleLoading} onClick={() => { setLifecycleLoading(true); void checkoutApi.prepareRegister(businessSession.businessSessionId, registerId, terminalId).then(() => refreshLifecycle()).then(() => setShowCashOperations(true)).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false)); }}>レジ準備を開始する</button></> : <><p className="lifecycle-kicker">レジ精算</p><h1>{registerState.state === "closed" ? "このレジは精算済みです" : "準備金を入力してください"}</h1><p>{registerState.state === "closed" ? "営業全体はまだ開局中です。最後のレジ精算後は、責任者が営業を終了してください。" : "準備金の金種別実査が確定するまで、商品登録と会計操作は停止しています。"}</p>{registerState.state === "preparing" && <button onClick={() => setShowCashOperations(true)}>準備金入力を開く</button>}{canOpenCashOperationsForReopen(registerState.state, authActor.role) && <button onClick={() => setShowCashOperations(true)}>現金管理を開く</button>}{registerState.state === "closed" && (authActor.role === "manager" || authActor.role === "admin") && <button className="cash-danger" disabled={lifecycleLoading} onClick={() => { setLifecycleLoading(true); setLifecycleError(""); void checkoutApi.closeBusinessSession(businessSession.businessSessionId, terminalId).then((session) => { setBusinessSession(session); }).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false)); }}>営業を終了する</button>}</>)}
-      {lifecycleLoading && <p>状態を確認しています…</p>}{lifecycleError && <p className="lifecycle-error" role="alert">{lifecycleError}</p>}
+      {authActor && (businessSession?.state === "closed" ? <><p className="lifecycle-kicker">営業終了</p><h1>精算が全レジで終了しました。お疲れ様でした。気をつけてお帰りください</h1><p>責任者のサインオン状態は失効しました。この画面を閉じるか、次の営業で改めてサインオンしてください。</p></> : !businessSession ? <><p className="lifecycle-kicker">未開局</p><h1>営業全体が未開局です</h1><p>{authActor.displayName}（{authActor.role}）でサインオン中です。営業日を確認して開局してください。</p><button disabled={lifecycleLoading} onClick={() => { setLifecycleLoading(true); void checkoutApi.openBusinessSession(catalog.eventId, localBusinessDate(), registerId).then((session) => { setBusinessSession(session); setLifecycleError(""); }).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false)); }}>営業全体を開局する</button></> : !registerState ? <><p className="lifecycle-kicker">営業全体開局済み</p><h1>レジの準備を開始してください</h1><p>営業セッション {businessSession.sessionNo}／営業日 {businessSession.businessDate}</p><button disabled={lifecycleLoading} onClick={() => { setLifecycleLoading(true); void checkoutApi.prepareRegister(businessSession.businessSessionId, registerId, terminalId).then(() => refreshLifecycle()).then(() => setShowCashOperations(true)).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false)); }}>レジ準備を開始する</button></> : <><p className="lifecycle-kicker">レジ精算</p><h1>{registerState.state === "closed" ? "このレジは精算済みです" : "準備金を入力してください"}</h1><p>{registerState.state === "closed" ? "営業全体はまだ開局中です。最後のレジ精算後は、責任者が営業を終了してください。" : "準備金の金種別実査が確定するまで、商品登録と会計操作は停止しています。"}</p>{registerState.state === "preparing" && <button onClick={() => setShowCashOperations(true)}>準備金入力を開く</button>}{canOpenCashOperationsForReopen(registerState.state, authActor.role) && <button onClick={() => setShowCashOperations(true)}>現金管理を開く</button>}{registerState.state === "closed" && (authActor.role === "manager" || authActor.role === "admin") && <button className="cash-danger" disabled={lifecycleBusy} onClick={() => closeBusiness(businessSession.businessSessionId)}>営業を終了する</button>}</>)}
+      {lifecycleBusy && <p>状態を確認しています…</p>}
+      {businessCloseStatus && businessCloseStatus !== "pending" && <p className="lifecycle-error" role="alert">{businessCloseStatus.error}</p>}
+      {lifecycleError && <p className="lifecycle-error" role="alert">{lifecycleError}</p>}
       {authActor && !businessSession && authActor.role === "admin" && <button className="lifecycle-secondary" disabled={lifecycleLoading} onClick={() => { setLifecycleLoading(true); void checkoutApi.reloadCatalog(catalog.eventId).then((result) => { setCatalog(result.catalog as EventCatalog); setLifecycleError("YAML設定を再読み込みしました。内容を確認してから開局してください。"); }).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false)); }}>YAML設定を再読み込み</button>}
       {authActor && <button className="lifecycle-secondary" onClick={signOut}>サインオフ</button>}
     </section>
