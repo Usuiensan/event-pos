@@ -64,7 +64,7 @@ export function createHold(db: PosDatabase, input: HoldInput) {
     const claimedInCall = new Map<string, number>();
     for (const requested of lines) {
       if (!Number.isSafeInteger(requested.quantity) || requested.quantity < 1) throw new CheckoutError(400, "HOLD_QUANTITY_INVALID", "取り置き数は1以上の整数です");
-      const product = db.prepare("SELECT product_id,product_code,name FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, requested.productCode) as { product_id: string; product_code: string; name: string } | undefined;
+      const product = db.prepare("SELECT product_id,product_code,name,sale_state FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, requested.productCode) as { product_id: string; product_code: string; name: string; sale_state: string } | undefined;
       if (!product) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
       const inventory = db.prepare(`SELECT json_extract(p.value,'$.inventory.openingQuantity') AS opening_quantity,
           COALESCE((SELECT SUM(quantity_delta) FROM inventory_movements WHERE event_id=? AND product_id=?),0) AS quantity_delta,
@@ -75,6 +75,7 @@ export function createHold(db: PosDatabase, input: HoldInput) {
       // 現行カタログに載っていない商品（再取込で削除された商品）は取り置きできない（F-103）。
       // 照会に行がないと期首数量が不明で不足0と判定され、allowShortage なしでも成立してしまうため。
       if (inventory === undefined) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
+      if (product.sale_state !== "on_sale") throw new CheckoutError(409, "PRODUCT_OFF_SALE", "販売停止中の商品です", { productCode: requested.productCode });
       const remaining = inventory?.opening_quantity === null || inventory === undefined ? null : Number(inventory.opening_quantity) + Number(inventory.quantity_delta);
       const alreadyClaimed = claimedInCall.get(product.product_id) ?? 0;
       const shortage = remaining === null ? 0 : Math.max(0, alreadyClaimed + requested.quantity - (remaining - Number(inventory?.reserved ?? 0)));
