@@ -78,11 +78,39 @@ describe("印字できない文字を含むカタログの保存拒否（F-070/F
     expect((await app.inject("/api/v1/events/bad-code-event/catalog")).statusCode).toBe(404);
   });
 
+  it("商品コードに { を含むカタログは400で拒否され保存されない（F-129）", async () => {
+    const app = buildApp({ database: openDatabase() }); apps.push(app);
+    const response = await app.inject({ method: "PUT", url: "/api/v1/events/bad-brace-event/catalog", payload: makeCatalog("bad-brace-event", { productCode: "{B96385074" }) });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().message).toContain("バーコードで表現できない文字");
+    expect(response.json().message).toContain("products[0].productCode");
+    expect((await app.inject("/api/v1/events/bad-brace-event/catalog")).statusCode).toBe(404);
+  });
+
   it("印字できる商品コードのカタログは保存できる（F-126）", async () => {
     const app = buildApp({ database: openDatabase() }); apps.push(app);
     const response = await app.inject({ method: "PUT", url: "/api/v1/events/good-code-event/catalog", payload: makeCatalog("good-code-event", { productCode: "BOOK123" }) });
     expect(response.statusCode).toBe(200);
     expect((await app.inject("/api/v1/events/good-code-event/catalog")).statusCode).toBe(200);
+  });
+});
+
+describe("保存済みの { を含む商品コードへのラベル発行防御（F-129）", () => {
+  it("既存データに { を含む商品コードが残っていてもバーコードラベルは発行されない", async () => {
+    const db: PosDatabase = openDatabase();
+    const app = buildApp({ database: db }); apps.push(app);
+    const eventId = "legacy-brace-event";
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: makeCatalog(eventId) })).statusCode).toBe(200);
+    // 保存時検証が入る前に保存されたデータを再現する（catalog_json を直接書き換える）
+    const record = db.prepare("SELECT catalog_json FROM event_catalogs WHERE event_id=?").get(eventId) as { catalog_json: string };
+    const parsed = JSON.parse(record.catalog_json) as { products: Array<{ productCode: string }> };
+    parsed.products[0]!.productCode = "{B96385074";
+    db.prepare("UPDATE event_catalogs SET catalog_json=? WHERE event_id=?").run(JSON.stringify(parsed), eventId);
+    await openRegisterForTest(app, eventId, "2026-08-02", "register-1");
+    const response = await app.inject({ method: "POST", url: "/api/v1/product-barcode-labels", headers: { "x-pos-role": "operator", "x-pos-actor-id": "staff-001" }, payload: { eventId, productCode: "{B96385074", quantity: 1, terminalId: "register-1" } });
+    expect(response.statusCode).toBe(422);
+    expect(response.json().error.code).toBe("PRODUCT_BARCODE_INVALID");
+    expect(db.prepare("SELECT COUNT(*) AS c FROM print_jobs WHERE document_type='product-barcode-label'").get()).toEqual({ c: 0 });
   });
 });
 
