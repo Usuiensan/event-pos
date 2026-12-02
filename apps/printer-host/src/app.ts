@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { PrinterDispatchFailure, PrinterDispatchResult, PrintJob, PrintJobState, PrintJobStateUpdate } from "@event-pos/contracts";
+import { printerDispatchReadiness, type PrinterDispatchFailure, type PrinterDispatchResult, type PrintJob, type PrintJobState, type PrintJobStateUpdate } from "@event-pos/contracts";
 import { bytesSha256 } from "@event-pos/escpos";
 import { renderEscPos, TransportSendError, type PrinterTransport } from "./transport.js";
 import { AsyncMutex } from "./mutex.js";
@@ -84,21 +84,11 @@ export function buildPrinterHost(options: PrinterHostOptions): FastifyInstance {
       try { bytes = renderEscPos(job); } catch (error) { return reject(reply, job, { code: "RENDER_FAILED", message: error instanceof Error ? error.message : "render failed", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: false }); }
       const hash = bytesSha256(bytes);
       const status = (existing ? undefined : cachedStatus()) ?? await readStatus();
-      const reachable = status.reachable.support === "supported" && status.reachable.value;
-      const explicitlyOffline = status.online.support === "supported" && !status.online.value;
-      const coverOpen = status.coverOpen.support === "supported" && status.coverOpen.value;
-      const paperEmpty = status.paper.support === "supported" && status.paper.value === "empty";
-      // RAW spooler may prove physical reachability without providing online,
-      // cover or paper sensors. Keep those capabilities unknown, but permit one
-      // dispatch attempt while no measured capability explicitly blocks it.
-      const ready = reachable && !explicitlyOffline && !coverOpen && !paperEmpty;
-      if (!ready) {
-        // 実測できた異常（カバー開・用紙切れ・明示的なオフライン／到達不可）は
-        // device fault として扱い、キューの責任者再開を待つ。
-        if (coverOpen) return reject(reply, job, { code: "PRINTER_COVER_OPEN", message: "プリンターカバーが開いているため送信できません", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true, statusObservation: status });
-        if (paperEmpty) return reject(reply, job, { code: "PAPER_OUT", message: "用紙切れのため送信できません", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true, statusObservation: status });
-        const measuredOffline = explicitlyOffline || (status.reachable.support === "supported" && !status.reachable.value);
-        if (measuredOffline) return reject(reply, job, { code: "PRINTER_OFFLINE", message: "プリンターがオフラインのため送信できません", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true, statusObservation: status });
+      const readiness = printerDispatchReadiness(status);
+      if (readiness !== "ready") {
+        if (readiness === "cover_open") return reject(reply, job, { code: "PRINTER_COVER_OPEN", message: "プリンターカバーが開いているため送信できません", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true, statusObservation: status });
+        if (readiness === "paper_out") return reject(reply, job, { code: "PAPER_OUT", message: "用紙切れのため送信できません", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true, statusObservation: status });
+        if (readiness === "offline") return reject(reply, job, { code: "PRINTER_OFFLINE", message: "プリンターがオフラインのため送信できません", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true, statusObservation: status });
         // 状態が未確認（unknown）なだけなら一時的な失敗として扱い、device fault
         // にはしない。サーバー側の通常バックオフで自動再試行される（F-057）。
         return reject(reply, job, { code: "STATUS_UNKNOWN", message: "プリンター状態を送信可能と確認できません", acceptedBytes: 0, notSentProven: true, retryable: true, deviceFault: false, statusObservation: status });
