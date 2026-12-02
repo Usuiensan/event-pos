@@ -286,15 +286,16 @@ export function getRegisterSaleDraft(db: PosDatabase, registerId: string, eventI
       WHERE b.state='open' AND c.cashbox_id=? AND c.state='open' AND c.opening_yen IS NOT NULL
       ORDER BY b.opened_at DESC, b.rowid DESC LIMIT 1`).get(registerId)) as { session_id: string } | undefined;
   if (current) {
-    // 編集中の下書きを最優先し、完了済みの候補は作成日時順ではなく
-    // 紐づく売上の確定日時順で選ぶ（F-083。保留→呼戻→確定した会計より
-    // 後に作られた別会計が先に確定していても、再読込後に呼戻会計が返る）。
-    // 同一時刻の順序は売上の登録順（transactions.rowid）で確定させる。
+    // 保留一覧で別会計を中止した場合は顧客表示が更新されない（F-106）。
+    // 顧客表示に反映された中止だけを復元候補にし、確定と同時刻なら中止を優先する。
     const row = db.prepare(`SELECT d.draft_id FROM sale_drafts d
       LEFT JOIN transactions t ON t.transaction_id=d.completed_transaction_id
+      LEFT JOIN customer_display_states s ON s.register_id=d.register_id AND s.cash_session_id=d.cash_session_id
       WHERE d.register_id=? AND d.cash_session_id=?
+        AND (d.state<>'canceled' OR d.draft_id=json_extract(s.public_projection_json,'$.draftId'))
       ORDER BY CASE WHEN d.state IN ('editing','payment','finalizing') THEN 0 ELSE 1 END,
-        COALESCE(t.created_at, d.created_at) DESC, t.rowid DESC, d.created_at DESC, d.rowid DESC LIMIT 1`)
+        CASE WHEN d.state='canceled' THEN d.updated_at ELSE COALESCE(t.created_at, d.created_at) END DESC,
+        (d.state='canceled') DESC, t.rowid DESC, d.created_at DESC, d.rowid DESC LIMIT 1`)
       .get(registerId, current.session_id) as { draft_id: string } | undefined;
     return row ? getSaleDraft(db, row.draft_id) : undefined;
   }
