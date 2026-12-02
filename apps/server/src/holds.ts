@@ -78,7 +78,7 @@ export function createHold(db: PosDatabase, input: HoldInput) {
       if (product.sale_state !== "on_sale") throw new CheckoutError(409, "PRODUCT_OFF_SALE", "販売停止中の商品です", { productCode: requested.productCode });
       const remaining = inventory?.opening_quantity === null || inventory === undefined ? null : Number(inventory.opening_quantity) + Number(inventory.quantity_delta);
       const alreadyClaimed = claimedInCall.get(product.product_id) ?? 0;
-      const shortage = remaining === null ? 0 : Math.max(0, alreadyClaimed + requested.quantity - (remaining - Number(inventory?.reserved ?? 0)));
+      const shortage = remaining === null ? 0 : Math.max(0, requested.quantity - Math.max(0, remaining - Number(inventory?.reserved ?? 0) - alreadyClaimed));
       if (shortage && !input.allowShortage) throw new CheckoutError(409, "HOLD_STOCK_SHORTAGE", "在庫不足のため明示続行が必要です", { productCode: requested.productCode, shortage });
       claimedInCall.set(product.product_id, alreadyClaimed + requested.quantity);
       stored.push({ productId: product.product_id, productCode: product.product_code, name: product.name, quantity: requested.quantity, shortage });
