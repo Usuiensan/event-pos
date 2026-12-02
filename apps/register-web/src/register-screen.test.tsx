@@ -8,7 +8,7 @@ import type { AuthActor } from "./checkout-api.js";
 const hooks = vi.hoisted(() => ({
   states: new Map<number, unknown>(),
   cursor: 0,
-  effects: [] as Array<() => void>,
+  effects: [] as Array<{ run: () => void; deps: readonly unknown[] | undefined }>,
   root: undefined as unknown,
 }));
 
@@ -20,7 +20,7 @@ vi.mock("react-dom/client", () => ({
 
 vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(),
-  useEffect: (effect: () => void) => { hooks.effects.push(effect); },
+  useEffect: (run: () => void, deps?: readonly unknown[]) => { hooks.effects.push({ run, deps }); },
   useLayoutEffect: () => undefined,
   useRef: (current: unknown) => ({ current }),
   useMemo: (calculate: () => unknown) => calculate(),
@@ -44,7 +44,7 @@ function findBusinessTabDashboard(screen: ReactNode) {
       child.type === "strong" && child.props.children === "運用ダッシュボード"));
 }
 
-function findMenuDashboard(screen: ReactNode, label: string) {
+function findButton(screen: ReactNode, label: string) {
   return allElements(screen).find((element) =>
     element.type === "button" && Children.toArray(element.props.children as ReactNode).join("") === label);
 }
@@ -87,9 +87,10 @@ async function setup(responsibleNumber: string) {
   return { app, actor, catalog, businessSession, cashSession, appNode };
 }
 
-function renderApp(appNode: { type: (props: unknown) => ReactNode; props: unknown }, seeds: Map<number, unknown>) {
-  hooks.states = new Map(seeds);
+function renderApp(appNode: { type: (props: unknown) => ReactNode; props: unknown }, seeds?: Map<number, unknown>) {
+  if (seeds) hooks.states = new Map(seeds);
   hooks.cursor = 0;
+  hooks.effects = [];
   return appNode.type(appNode.props);
 }
 
@@ -143,7 +144,7 @@ it("業務メニューの運用ダッシュボードも権限で無効表示が�
   const operatorSetup = await setup("001");
   try {
     const operatorScreen = renderApp(operatorSetup.appNode, baseSeeds(operatorSetup.actor, operatorSetup.catalog, operatorSetup.businessSession, operatorSetup.cashSession, [[25, true]]));
-    const operatorEntry = findMenuDashboard(operatorScreen, "運用ダッシュボード（責任者以上の権限が必要です）");
+    const operatorEntry = findButton(operatorScreen, "運用ダッシュボード（責任者以上の権限が必要です）");
     expect(operatorEntry).toBeDefined();
     expect(operatorEntry!.props.disabled).toBe(true);
   } finally {
@@ -153,11 +154,56 @@ it("業務メニューの運用ダッシュボードも権限で無効表示が�
   const managerSetup = await setup("002");
   try {
     const managerScreen = renderApp(managerSetup.appNode, baseSeeds(managerSetup.actor, managerSetup.catalog, managerSetup.businessSession, managerSetup.cashSession, [[25, true]]));
-    const managerEntry = findMenuDashboard(managerScreen, "運用ダッシュボード");
+    const managerEntry = findButton(managerScreen, "運用ダッシュボード");
     expect(managerEntry).toBeDefined();
     expect(managerEntry!.props.disabled).toBe(false);
   } finally {
     vi.unstubAllGlobals();
     await managerSetup.app.close();
+  }
+});
+
+it("営業終了の409拒否理由は同じ営業・レジの定期取得に成功しても表示される（F-139）", async () => {
+  const { app, actor, catalog, businessSession, cashSession, appNode } = await setup("002");
+  const settled = { ...cashSession, state: "closed" };
+  const rejection = { code: "ACTIVE_DRAFTS_EXIST", message: "未確定の会計が残っています" };
+  const retryRejection = { code: "REGISTER_NOT_CLOSED", message: "精算されていないレジがあります" };
+  const snapshot = vi.fn(() => Response.json({ business: businessSession, cashSession: settled }));
+  const close = vi.fn(() => Response.json({ error: retryRejection }, { status: 409 }))
+    .mockImplementationOnce(() => Response.json({ error: rejection }, { status: 409 }));
+  const intervals = vi.spyOn(window, "setInterval");
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.startsWith("/api/v1/business-sessions/current?")) return Response.json({ session: businessSession });
+    if (url.includes("/register-state?")) return snapshot();
+    if (url.endsWith("/close")) return close();
+    throw new Error(`Unexpected request: ${url}`);
+  }));
+
+  try {
+    const screen = () => renderApp(appNode);
+    const closeButton = () => findButton(screen(), "営業を終了する")!.props;
+    const alerts = () => allElements(screen()).filter((item) => item.props.role === "alert" && item.props.className === "lifecycle-error").map((item) => item.props.children);
+    renderApp(appNode, baseSeeds(actor, catalog, businessSession, settled));
+    hooks.effects.find(({ deps }) => deps?.[0] === actor && deps[1] === catalog.eventId)!.run();
+    const [poll, interval] = intervals.mock.calls[0]!;
+    expect(interval).toBe(2_000);
+    await vi.waitFor(() => expect(closeButton().disabled).toBe(false));
+
+    (closeButton().onClick as () => void)();
+    await vi.waitFor(() => expect(alerts()).toContain(rejection.message));
+    (poll as () => void)();
+    await vi.waitFor(() => {
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(closeButton().disabled).toBe(false);
+    });
+    expect(alerts()).toContain(rejection.message);
+
+    (closeButton().onClick as () => void)();
+    expect(alerts()).not.toContain(rejection.message);
+    await vi.waitFor(() => expect(alerts()).toContain(retryRejection.message));
+  } finally {
+    intervals.mockRestore();
+    vi.unstubAllGlobals();
+    await app.close();
   }
 });
