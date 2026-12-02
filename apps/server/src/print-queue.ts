@@ -1,4 +1,4 @@
-import type { PrinterDispatchFailure, PrinterDispatchResult, PrinterStatusObservation, PrintJob } from "@event-pos/contracts";
+import { printerDispatchReadiness, type PrinterDispatchFailure, type PrinterDispatchResult, type PrinterStatusObservation, type PrintJob } from "@event-pos/contracts";
 import { bytesSha256 } from "@event-pos/escpos";
 import { uuidV7 } from "./checkout-store.js";
 import { getPrintJob, type PosDatabase } from "./db.js";
@@ -11,6 +11,7 @@ export class PrinterHostFailure extends Error {
 
 export type QueueRunResult = "idle" | "blocked" | "processed";
 type Clock = () => Date;
+const DEVICE_OFFLINE_RECHECK_MS = 5_000;
 
 function transaction(db: PosDatabase, work: () => void): void {
   db.exec("BEGIN IMMEDIATE");
@@ -23,14 +24,13 @@ function headOperation(db: PosDatabase): Record<string, unknown> | undefined {
 
 export type PrintQueueStatus = { blocked: boolean; blockReason: string | null; jobId: string | null; errorMessage: string | null; waitingJobs: number };
 
-// 画面表示用にキューの停止状態を返す。device fault で止まっている場合は、
-// 先頭ジョブの失敗理由もあわせて返す（F-057）。
+// キューの停止中や接続待ちには、先頭ジョブの失敗理由も返す。
 export function getPrintQueueStatus(db: PosDatabase): PrintQueueStatus {
   const waitingJobs = Number((db.prepare("SELECT COUNT(*) AS count FROM printer_operations WHERE printer_id='receipt-1' AND state IN ('pending','sending','retry_wait')").get() as { count: number }).count);
   const head = headOperation(db);
-  if (!head || head.block_reason !== "device_fault") return { blocked: false, blockReason: null, jobId: null, errorMessage: null, waitingJobs };
+  if (!head || (head.block_reason !== "device_fault" && head.block_reason !== "device_offline")) return { blocked: false, blockReason: null, jobId: null, errorMessage: null, waitingJobs };
   const job = getPrintJob(db, String(head.payload_ref));
-  return { blocked: true, blockReason: "device_fault", jobId: String(head.payload_ref), errorMessage: job?.errorMessage ?? null, waitingJobs };
+  return { blocked: true, blockReason: head.block_reason, jobId: String(head.payload_ref), errorMessage: job?.errorMessage ?? null, waitingJobs };
 }
 
 function updateAttempt(db: PosDatabase, jobId: string, attemptNo: number, values: { phase?: string; endedAt?: string; adapterHash?: string; writeHash?: string; acceptedBytes?: number; result?: string; errorCode?: string; errorMessage?: string; transportEvidence?: unknown; statusObservation?: unknown }): void {
@@ -101,6 +101,20 @@ export class PersistentPrintQueue {
     if (this.pendingResult) return this.savePendingResult();
     const operation = headOperation(this.db); if (!operation) return "idle";
     if (operation.state === "sending") return "blocked";
+    if (operation.block_reason === "device_offline") {
+      const availableAt = String(operation.available_at);
+      if (Date.parse(availableAt) > this.clock().getTime()) {
+        this.schedule(availableAt);
+        return "blocked";
+      }
+      if (!this.host.getStatus) return "blocked";
+      let observation: PrinterStatusObservation | undefined;
+      try { observation = await this.host.getStatus(); } catch {
+        // 状態を取得できなければ、次の確認まで接続待ちを続ける。
+      }
+      const result = this.applyOfflineStatus(operation, observation);
+      if (result !== "ready") return result;
+    }
     if (operation.block_reason === "device_fault") return "blocked";
     const now = this.clock();
     if (operation.state === "retry_wait" && Date.parse(String(operation.available_at)) > now.getTime()) { this.schedule(String(operation.available_at)); return "blocked"; }
@@ -181,6 +195,45 @@ export class PersistentPrintQueue {
     return this.savePendingResult();
   }
 
+  private applyOfflineStatus(operation: Record<string, unknown>, observation: PrinterStatusObservation | undefined): "ready" | "blocked" | "processed" {
+    const readiness = observation ? printerDispatchReadiness(observation) : "unknown";
+    const now = this.clock();
+    const updatedAt = now.toISOString();
+    const operationId = String(operation.operation_id);
+    const jobId = String(operation.payload_ref);
+    // 状態取得中の手動再開や新しい印刷試行には、取得した状態を適用しない。
+    const offlineCheck = "WHERE operation_id=? AND block_reason='device_offline' AND attempt_count=? AND available_at=?";
+    const match = [operationId, Number(operation.attempt_count), String(operation.available_at)] as const;
+    if (readiness === "ready") {
+      let resumed = false;
+      transaction(this.db, () => {
+        const result = this.db.prepare(`UPDATE printer_operations SET state='pending',block_reason=NULL,available_at=?,updated_at=? ${offlineCheck}`).run(updatedAt, updatedAt, ...match);
+        if (result.changes === 0) return;
+        this.db.prepare("UPDATE print_jobs SET state='pending',updated_at=?,error_message=NULL WHERE job_id=?").run(updatedAt, jobId);
+        this.db.prepare("INSERT INTO audit_log (action,entity_type,entity_id,detail_json,created_at) VALUES ('printer_auto_resume','printer_operation',?,?,?)")
+          .run(operationId, JSON.stringify({ actorId: "system", reason: "printer_offline_recovered" }), updatedAt);
+        resumed = true;
+      });
+      return resumed ? "ready" : "processed";
+    }
+    if (readiness === "cover_open" || readiness === "paper_out") {
+      const message = readiness === "cover_open" ? "プリンターカバーが開いているため送信できません" : "用紙切れのため送信できません";
+      let blocked = false;
+      transaction(this.db, () => {
+        const result = this.db.prepare(`UPDATE printer_operations SET block_reason='device_fault',updated_at=? ${offlineCheck}`).run(updatedAt, ...match);
+        if (result.changes === 0) return;
+        this.db.prepare("UPDATE print_jobs SET updated_at=?,error_message=? WHERE job_id=?").run(updatedAt, message, jobId);
+        blocked = true;
+      });
+      return blocked ? "blocked" : "processed";
+    }
+    const nextCheckAt = new Date(now.getTime() + DEVICE_OFFLINE_RECHECK_MS).toISOString();
+    const result = this.db.prepare(`UPDATE printer_operations SET available_at=?,updated_at=? ${offlineCheck}`).run(nextCheckAt, updatedAt, ...match);
+    if (result.changes === 0) return "processed";
+    this.schedule(nextCheckAt);
+    return "blocked";
+  }
+
   private savePendingResult(): QueueRunResult {
     const pending = this.pendingResult!;
     try {
@@ -206,16 +259,15 @@ export class PersistentPrintQueue {
   private finishFailure(operation: Record<string, unknown>, job: PrintJob, attemptNo: number, failure: PrinterDispatchFailure): void {
     const now = this.clock(); const endedAt = now.toISOString(); const maxAttempts = Number(operation.max_attempts ?? 4);
     const safeRetry = failure.retryable && failure.notSentProven && failure.acceptedBytes === 0 && !failure.deviceFault && attemptNo < maxAttempts;
-    // 送信前の障害では、責任者が再開するまで先頭ジョブを保持する。
     const deviceBlock = failure.deviceFault && failure.notSentProven && failure.acceptedBytes === 0;
-    const backoff = [2, 5, 15][attemptNo - 1] ?? 15; const availableAt = new Date(now.getTime() + backoff * 1000).toISOString();
+    const deviceOffline = deviceBlock && failure.code === "PRINTER_OFFLINE";
+    const delay = deviceOffline ? DEVICE_OFFLINE_RECHECK_MS : safeRetry ? ([2, 5, 15][attemptNo - 1] ?? 15) * 1_000 : 0;
+    const availableAt = new Date(now.getTime() + delay).toISOString();
     transaction(this.db, () => {
       updateAttempt(this.db, job.jobId, attemptNo, { endedAt, acceptedBytes: failure.acceptedBytes, result: deviceBlock ? "device_fault" : safeRetry ? "retry_wait" : failure.notSentProven ? "failed" : "unknown", errorCode: failure.code, errorMessage: failure.message, transportEvidence: failure.transportEvidence, statusObservation: failure.statusObservation });
-      if (deviceBlock) {
-        this.db.prepare("UPDATE printer_operations SET state='retry_wait',block_reason='device_fault',available_at=?,updated_at=? WHERE operation_id=?").run(endedAt, endedAt, String(operation.operation_id));
-        this.db.prepare("UPDATE print_jobs SET state='retry_wait',delivery_certainty='not_sent',updated_at=?,error_message=? WHERE job_id=?").run(endedAt, failure.message, job.jobId);
-      } else if (safeRetry) {
-        this.db.prepare("UPDATE printer_operations SET state='retry_wait',available_at=?,updated_at=? WHERE operation_id=?").run(availableAt, endedAt, String(operation.operation_id));
+      if (deviceBlock || safeRetry) {
+        const blockReason = deviceOffline ? "device_offline" : deviceBlock ? "device_fault" : null;
+        this.db.prepare("UPDATE printer_operations SET state='retry_wait',block_reason=?,available_at=?,updated_at=? WHERE operation_id=?").run(blockReason, availableAt, endedAt, String(operation.operation_id));
         this.db.prepare("UPDATE print_jobs SET state='retry_wait',delivery_certainty='not_sent',updated_at=?,error_message=? WHERE job_id=?").run(endedAt, failure.message, job.jobId);
       } else {
         const certainty = failure.notSentProven && failure.acceptedBytes === 0 ? "not_sent" : "unknown";
@@ -223,16 +275,22 @@ export class PersistentPrintQueue {
         this.db.prepare("UPDATE print_jobs SET state='failed',delivery_certainty=?,updated_at=?,error_message=? WHERE job_id=?").run(certainty, endedAt, failure.message, job.jobId);
       }
     });
-    if (safeRetry) this.schedule(availableAt);
+    if (deviceOffline || safeRetry) this.schedule(availableAt);
   }
 
   resumeDeviceFault(actorId: string): boolean {
     if (!actorId.trim()) throw new Error("責任者IDが必要です");
-    const operation = headOperation(this.db); if (!operation || operation.block_reason !== "device_fault") return false;
-    const now = this.clock().toISOString(); transaction(this.db, () => {
+    let resumed = false;
+    const now = this.clock().toISOString();
+    transaction(this.db, () => {
+      const operation = headOperation(this.db);
+      if (!operation || (operation.block_reason !== "device_fault" && operation.block_reason !== "device_offline")) return;
       this.db.prepare("UPDATE printer_operations SET state='pending',block_reason=NULL,available_at=?,updated_at=? WHERE operation_id=?").run(now, now, String(operation.operation_id));
       this.db.prepare("UPDATE print_jobs SET state='pending',updated_at=?,error_message=NULL WHERE job_id=?").run(now, String(operation.payload_ref));
       this.db.prepare("INSERT INTO audit_log (action,entity_type,entity_id,detail_json,created_at) VALUES ('printer_resume','printer_operation',?,?,?)").run(String(operation.operation_id), JSON.stringify({ actorId }), now);
-    }); this.trigger(); return true;
+      resumed = true;
+    });
+    if (resumed) this.trigger();
+    return resumed;
   }
 }

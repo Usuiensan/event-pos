@@ -33,6 +33,7 @@ export function printerAlert(observation: PrinterStatusObservation | null | unde
 
 export function printQueueBlockMessage(queue: PrintQueueStatusDto | null | undefined): string | null {
   if (!queue?.blocked) return null;
+  if (queue.blockReason === "device_offline") return "プリンターが接続されていません。接続されると自動で印刷を再開します。";
   if (queue.blockReason === "result_save_pending") return "印刷結果の保存を再試行しています。保存でき次第、後続の印刷を続けます。";
   return `印刷キューが停止しています${queue.errorMessage ? `（${queue.errorMessage}）` : ""}。障害を取り除いてから「印刷を再開」を押してください。`;
 }

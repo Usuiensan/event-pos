@@ -18,6 +18,16 @@ export type PrinterStatusObservation = {
   raw: unknown;
 };
 
+export function printerDispatchReadiness(status: PrinterStatusObservation): "ready" | "offline" | "cover_open" | "paper_out" | "unknown" {
+  const { reachable, online, coverOpen, paper } = status;
+  if (coverOpen.support === "supported" && coverOpen.value) return "cover_open";
+  if (paper.support === "supported" && paper.value === "empty") return "paper_out";
+  if ((online.support === "supported" && !online.value) ||
+      (reachable.support === "supported" && !reachable.value)) return "offline";
+  // 到達可能なら、オンライン・カバー・用紙の状態が取得できない機種でも送信できる。
+  return reachable.support === "supported" ? "ready" : "unknown";
+}
+
 export type PrintJob = {
   jobId: string;
   operationId?: string;

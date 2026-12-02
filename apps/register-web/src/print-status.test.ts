@@ -131,6 +131,11 @@ describe("printer alert (F-057)", () => {
     expect(printQueueBlockMessage(undefined)).toBeNull();
   });
 
+  it("接続待ち中は、接続後の自動再開を案内する", () => {
+    const queue = { blocked: true, blockReason: "device_offline", jobId: "job-1", errorMessage: "オフライン", waitingJobs: 2 };
+    expect(printQueueBlockMessage(queue)).toBe("プリンターが接続されていません。接続されると自動で印刷を再開します。");
+  });
+
   it("印刷結果の保存待ちは自動再試行を案内する (F-117)", () => {
     const queue = { blocked: true, blockReason: "result_save_pending", jobId: "job-1", errorMessage: null, waitingJobs: 2 };
     expect(printQueueBlockMessage(queue)).toBe("印刷結果の保存を再試行しています。保存でき次第、後続の印刷を続けます。");

@@ -159,6 +159,7 @@ describe("persistent print queue", () => {
   it("short write・timeout・host crashはunknownとして失敗し、自動再送しない", async () => {
     for (const [jobId, thrown] of [
       ["short", failure({ code: "SHORT_WRITE", acceptedBytes: 3, notSentProven: false })],
+      ["offline-unknown", failure({ code: "PRINTER_OFFLINE", notSentProven: false, deviceFault: true })],
       ["timeout", failure({ code: "TIMEOUT", acceptedBytes: 0, notSentProven: false })],
       ["crash", new Error("connection reset")],
     ] as const) {
@@ -207,7 +208,8 @@ describe("persistent print queue", () => {
   it("device faultでheadを止め、責任者の再開操作後に同じjobを送る", async () => {
     const db = database(); enqueueRaw(db, "paper-out"); enqueueRaw(db, "later");
     let first = true; const order: string[] = [];
-    const queue = new PersistentPrintQueue(db, { accept: async (job) => {
+    const getStatus = vi.fn(() => new FakeTransport().getStatus());
+    const queue = new PersistentPrintQueue(db, { getStatus, accept: async (job) => {
       if (first) { first = false; throw failure({ code: "PAPER_OUT", message: "用紙切れ", deviceFault: true }); }
       order.push(job.jobId); return accepted(job);
     } }); queues.push(queue);
@@ -216,7 +218,118 @@ describe("persistent print queue", () => {
     expect(queue.resumeDeviceFault("manager-1")).toBe(true);
     await queue.waitForIdle();
     expect(order).toEqual(["paper-out", "later"]);
+    expect(getStatus).not.toHaveBeenCalled();
     expect(db.prepare("SELECT action,detail_json FROM audit_log WHERE action='printer_resume'").get()).toMatchObject({ action: "printer_resume" });
+  });
+
+  describe("接続待ち (F-109)", () => {
+    async function waitForConnection() {
+      const db = database();
+      enqueueRaw(db, "head"); enqueueRaw(db, "tail");
+      const ready = await new FakeTransport().getStatus();
+      const getStatus = vi.fn().mockResolvedValue(ready);
+      const accept = vi.fn(async (job: PrintJob) => accepted(job))
+        .mockRejectedValueOnce(failure({ code: "PRINTER_OFFLINE", deviceFault: true }));
+      let now = Date.parse("2026-08-02T00:00:00.000Z");
+      const queue = new PersistentPrintQueue(db, { accept, getStatus }, () => new Date(now));
+      queues.push(queue);
+      expect(await queue.runOnce()).toBe("processed");
+      return {
+        db, queue, ready, getStatus, accept,
+        advance: (ms: number) => { now += ms; },
+        operation: () => db.prepare("SELECT block_reason, available_at, attempt_count FROM printer_operations WHERE payload_ref='head'").get(),
+      };
+    }
+
+    it("5秒後に送信可能なら先頭から順に印刷し、自動再開を一度だけ記録する", async () => {
+      const { db, queue, getStatus, accept, advance, operation } = await waitForConnection();
+      expect(getPrintQueueStatus(db)).toMatchObject({ blocked: true, blockReason: "device_offline", jobId: "head", waitingJobs: 2 });
+      expect(getPrintJob(db, "head")).toMatchObject({ state: "retry_wait", deliveryCertainty: "not_sent" });
+      expect(operation()).toEqual({ block_reason: "device_offline", available_at: "2026-08-02T00:00:05.000Z", attempt_count: 1 });
+      advance(4_999);
+      expect(await queue.runOnce()).toBe("blocked");
+      expect(accept).toHaveBeenCalledTimes(1);
+      expect(getStatus).not.toHaveBeenCalled();
+      advance(1);
+      expect(await queue.runOnce()).toBe("processed");
+      expect(await queue.runOnce()).toBe("processed");
+      expect(await queue.runOnce()).toBe("idle");
+      expect(accept.mock.calls.map(([job]) => job.jobId)).toEqual(["head", "head", "tail"]);
+      expect(operation()).toMatchObject({ block_reason: null, attempt_count: 2 });
+      expect(db.prepare("SELECT entity_type, detail_json FROM audit_log WHERE action='printer_auto_resume'").all()).toEqual([
+        { entity_type: "printer_operation", detail_json: JSON.stringify({ actorId: "system", reason: "printer_offline_recovered" }) },
+      ]);
+    });
+
+    it("オフラインや状態取得の失敗が続く間は、送信せずに次の確認を待つ", async () => {
+      const { queue, ready, getStatus, accept, advance, operation } = await waitForConnection();
+      getStatus.mockResolvedValueOnce({ ...ready, reachable: { support: "supported", value: false } });
+      getStatus.mockRejectedValueOnce(new Error("状態取得に失敗しました"));
+      advance(5_000);
+      expect(await queue.runOnce()).toBe("blocked");
+      expect(operation()).toEqual({ block_reason: "device_offline", available_at: "2026-08-02T00:00:10.000Z", attempt_count: 1 });
+      advance(5_000);
+      expect(await queue.runOnce()).toBe("blocked");
+      expect(operation()).toEqual({ block_reason: "device_offline", available_at: "2026-08-02T00:00:15.000Z", attempt_count: 1 });
+      expect(accept).toHaveBeenCalledTimes(1);
+    });
+
+    it("接続待ち中に用紙切れを検知したら、責任者の再開を待つ", async () => {
+      const { db, queue, ready, getStatus, accept, advance } = await waitForConnection();
+      getStatus.mockResolvedValueOnce({ ...ready, paper: { support: "supported", value: "empty" } });
+      advance(5_000);
+      expect(await queue.runOnce()).toBe("blocked");
+      expect(getPrintQueueStatus(db)).toMatchObject({ blockReason: "device_fault", errorMessage: "用紙切れのため送信できません" });
+      advance(5_000);
+      expect(await queue.runOnce()).toBe("blocked");
+      expect(getStatus).toHaveBeenCalledTimes(1);
+      expect(accept).toHaveBeenCalledTimes(1);
+      expect(queue.resumeDeviceFault("manager-1")).toBe(true);
+      await queue.waitForIdle();
+      expect(getPrintJob(db, "head")).toMatchObject({ state: "completed" });
+    });
+
+    it("再起動後も接続待ちが残り、接続されれば自動で先頭から送る（起動時未接続）", async () => {
+      const db = database();
+      enqueueRaw(db, "head"); enqueueRaw(db, "tail");
+      const ready = await new FakeTransport().getStatus();
+      const getStatus = vi.fn().mockResolvedValue(ready);
+      const accept = vi.fn(async (job: PrintJob) => accepted(job))
+        .mockRejectedValueOnce(failure({ code: "PRINTER_OFFLINE", deviceFault: true }));
+      let now = Date.parse("2026-08-02T00:00:00.000Z");
+      const first = new PersistentPrintQueue(db, { accept, getStatus }, () => new Date(now));
+      expect(await first.runOnce()).toBe("processed");
+      expect(getPrintQueueStatus(db)).toMatchObject({ blocked: true, blockReason: "device_offline" });
+      await first.stop();
+
+      // サーバー再起動に相当する新しいキューでも、接続待ちのままでは送信しない。
+      const restarted = new PersistentPrintQueue(db, { accept, getStatus }, () => new Date(now));
+      queues.push(restarted);
+      expect(await restarted.runOnce()).toBe("blocked");
+      expect(accept).toHaveBeenCalledTimes(1);
+
+      now += 5_000;
+      expect(await restarted.runOnce()).toBe("processed");
+      expect(await restarted.runOnce()).toBe("processed");
+      expect(accept.mock.calls.map(([job]) => job.jobId)).toEqual(["head", "head", "tail"]);
+      expect(getPrintJob(db, "head")).toMatchObject({ state: "completed", deliveryCertainty: "accepted" });
+      expect(getPrintJob(db, "tail")).toMatchObject({ state: "completed", deliveryCertainty: "accepted" });
+      expect(db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action='printer_auto_resume'").get()).toEqual({ count: 1 });
+    });
+
+    it("状態確認中に手動で再開しても、解除も送信も重複しない", async () => {
+      const { db, queue, ready, getStatus, accept, advance } = await waitForConnection();
+      advance(5_000);
+      getStatus.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        expect(queue.resumeDeviceFault("manager-1")).toBe(true);
+        return ready;
+      });
+      queue.trigger();
+      await queue.waitForIdle();
+      expect(accept.mock.calls.map(([job]) => job.jobId)).toEqual(["head", "head", "tail"]);
+      expect(db.prepare("SELECT action FROM audit_log WHERE entity_type='printer_operation'").all()).toEqual([{ action: "printer_resume" }]);
+    });
   });
 
   it("送信開始の記録に失敗すると未送信で停止し、責任者の再開後に先頭から送る", async () => {
