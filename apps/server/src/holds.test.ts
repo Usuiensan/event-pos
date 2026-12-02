@@ -578,6 +578,20 @@ describe("取り置き",()=>{
     expect(db.prepare("SELECT reserved FROM inventory_balances WHERE event_id=? AND product_id=?").get(catalog.eventId, productId)).toMatchObject({ reserved: 4 });
   });
 
+  it("同じ商品を3明細に分けても、各明細の不足数はその明細で新たに不足する点数になる（F-138）", async () => {
+    const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
+    const limitedCatalog = { ...catalog, products: [{ ...catalog.products[0], inventory: { openingQuantity: 3 } }] };
+    await app.inject({ method: "PUT", url: "/api/v1/events/hold-event/catalog", payload: limitedCatalog });
+    await openRegisterForTest(app, catalog.eventId, "2026-08-03", "register-1");
+    const allowed = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId: catalog.eventId, registerId: "register-1", terminalId: "register-1", allowShortage: true, lines: [{ productCode: "00000001", quantity: 2 }, { productCode: "00000001", quantity: 2 }, { productCode: "00000001", quantity: 2 }] } });
+    expect(allowed.statusCode).toBe(201);
+    expect(allowed.json().lines.map((line: { shortage: number }) => line.shortage)).toEqual([0, 1, 2]);
+    expect(allowed.json().lines.reduce((sum: number, line: { shortage: number }) => sum + line.shortage, 0)).toBe(3);
+    expect(db.prepare("SELECT reserved FROM inventory_balances WHERE event_id=? AND product_id=?").get(catalog.eventId, "hold-event:00000001")).toMatchObject({ reserved: 6 });
+    const audit = db.prepare("SELECT detail_json FROM audit_log WHERE event_id=? AND action='hold_created' ORDER BY rowid DESC LIMIT 1").get(catalog.eventId) as { detail_json: string };
+    expect(JSON.parse(audit.detail_json).lines.map((line: { shortage: number }) => line.shortage)).toEqual([0, 1, 2]);
+  });
+
   it("カタログから削除した商品の取り置きは404で拒否され、引当は増えない（F-103）", async () => {
     const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
     const twoProductCatalog = { ...catalog, products: [
