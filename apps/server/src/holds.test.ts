@@ -12,32 +12,43 @@ const apps: FastifyInstance[]=[];
 afterEach(async()=>{while(apps.length)await apps.pop()!.close();});
 const catalog={eventId:"hold-event",products:[{productCode:"00000001",name:"予約商品",priceInclTax:500,taxRate:10,taxCategory:"inclusive_10",saleState:"on_sale"}],quickEntries:[],staffMembers:[{responsibleNumber:"001",displayName:"担当",role:"operator"},{responsibleNumber:"002",displayName:"責任者",role:"manager"}]};
 const trackedCatalog={...catalog,products:[{...catalog.products[0],inventory:{openingQuantity:10}}]};
+const holdProducts = [
+  { ...catalog.products[0]!, inventory: { openingQuantity: 2 } },
+  { ...catalog.products[0]!, productCode: "00000002", name: "別の商品", inventory: { openingQuantity: 2 } },
+];
+const stoppedHoldProducts = [holdProducts[0]!, { ...holdProducts[1]!, saleState: "off_sale" }];
+const offSaleError = { code: "PRODUCT_OFF_SALE", message: "販売停止中の商品です", details: { productCode: "00000002" } };
 
-async function prepareDraftForHold() {
+async function prepareDraftForHold(products = [{ ...catalog.products[0]!, inventory: { openingQuantity: 3 } }]) {
   const db = openDatabase();
   const app = buildApp({ database: db });
   apps.push(app);
   const { eventId } = catalog;
   const registerId = "register-1";
   const businessDate = "2026-08-03";
-  const product = { ...catalog.products[0]!, inventory: { openingQuantity: 3 } };
-  const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: { ...catalog, products: [product] } });
-  expect(saved.statusCode).toBe(200);
+  const saveProducts = (products: typeof holdProducts) => app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: { ...catalog, products } });
+  expect((await saveProducts(products)).statusCode).toBe(200);
   await openRegisterForTest(app, eventId, businessDate, registerId);
-  const startDraft = async () => {
+  const startDraft = async (lines = products) => {
     const empty = await app.inject({
       method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`,
       payload: { eventId, businessDate, terminalId: registerId, staffId: "001" },
     });
     expect(empty.statusCode).toBe(201);
-    const { draftId, version } = empty.json<SaleDraftDto>();
-    const added = await app.inject({
-      method: "POST", url: `/api/v1/sale-drafts/${draftId}/lines`,
-      headers: { "if-match": String(version) }, payload: { productCode: product.productCode, quantity: 1 },
-    });
-    expect(added.statusCode).toBe(201);
-    return added.json<SaleDraftDto>();
+    let draft = empty.json<SaleDraftDto>();
+    for (const { productCode } of lines) {
+      const added = await app.inject({
+        method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`,
+        headers: { "if-match": String(draft.version) }, payload: { productCode, quantity: 1 },
+      });
+      expect(added.statusCode).toBe(201);
+      draft = added.json<SaleDraftDto>();
+    }
+    return draft;
   };
+  const submitLines = (lines: Array<{ productCode: string; quantity: number }>) => app.inject({
+    method: "POST", url: "/api/v1/holds", payload: { eventId, registerId, terminalId: registerId, lines },
+  });
   const submit = (draft: Pick<SaleDraftDto, "draftId" | "version">, register = registerId) => app.inject({
     method: "POST", url: "/api/v1/holds",
     payload: { eventId, registerId: register, terminalId: register, draftId: draft.draftId, version: draft.version },
@@ -47,10 +58,34 @@ async function prepareDraftForHold() {
     (SELECT count(*) FROM print_jobs WHERE document_type='hold_ticket') AS tickets,
     (SELECT count(*) FROM audit_log WHERE action='hold_created') AS audits`).get();
   const readDraft = async (draftId: string) => (await app.inject({ url: `/api/v1/sale-drafts/${draftId}` })).json<SaleDraftDto>();
-  return { app, db, eventId, registerId, startDraft, submit, inventory, counts, readDraft };
+  return { app, db, eventId, registerId, startDraft, submit, saveProducts, submitLines, inventory, counts, readDraft };
 }
 
 describe("登録明細からの取り置き", () => {
+  it("販売停止品を含む登録明細は変換を拒否し、作成済みの同じID・版は再取得できる（F-134）", async () => {
+    const { startDraft, submit, saveProducts, inventory, counts, readDraft } = await prepareDraftForHold(holdProducts);
+    const draft = await startDraft();
+    expect((await saveProducts(stoppedHoldProducts)).statusCode).toBe(200);
+
+    const rejected = await submit(draft);
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json().error).toMatchObject(offSaleError);
+    expect(counts()).toEqual({ holds: 0, tickets: 0, audits: 0 });
+    expect(await inventory()).toMatchObject([{ remaining: 2, reserved: 0 }, { remaining: 2, reserved: 0 }]);
+    expect(await readDraft(draft.draftId)).toMatchObject({ state: "editing", version: draft.version, lines: draft.lines });
+
+    expect((await saveProducts(holdProducts)).statusCode).toBe(200);
+    const created = await submit(draft);
+    expect(created.statusCode).toBe(201);
+    const { holdId, publicReference, printJobId } = created.json();
+    expect((await saveProducts(stoppedHoldProducts)).statusCode).toBe(200);
+    const replayed = await submit(draft);
+    expect(replayed.statusCode).toBe(201);
+    expect(replayed.json()).toMatchObject({ holdId, publicReference, printJobId });
+    expect(counts()).toEqual({ holds: 1, tickets: 1, audits: 1 });
+    expect(await inventory()).toMatchObject([{ remaining: 2, reserved: 1 }, { remaining: 2, reserved: 1 }]);
+  });
+
   it("同じ下書きと版の同時送信は受付番号と初回印刷ジョブを共有し、別の下書きは別番号になる", async () => {
     const { app, counts, eventId, inventory, readDraft, startDraft, submit } = await prepareDraftForHold();
     const draft = await startDraft();
@@ -167,6 +202,43 @@ async function preparePickup() {
 }
 
 describe("取り置き",()=>{
+  it("明細指定で販売停止品があると、取り置きと引当を作成しない（F-134）", async () => {
+    const { submitLines, counts, inventory } = await prepareDraftForHold(stoppedHoldProducts);
+    const rejected = await submitLines(holdProducts.map(({ productCode }) => ({ productCode, quantity: 1 })));
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json().error).toMatchObject(offSaleError);
+    expect(counts()).toEqual({ holds: 0, tickets: 0, audits: 0 });
+    expect(await inventory()).toMatchObject([{ remaining: 2, reserved: 0 }, { remaining: 2, reserved: 0 }]);
+  });
+
+  it("作成後に販売停止品を含む取り置きは明細を追加せず、販売再開まで引当を維持する（F-134）", async () => {
+    const { app, eventId, submitLines, startDraft, saveProducts, inventory, readDraft } = await prepareDraftForHold(holdProducts);
+    const lines = holdProducts.map(({ productCode }) => ({ productCode, quantity: 1 }));
+    const created = await submitLines(lines);
+    expect(created.statusCode).toBe(201);
+    const { holdId, publicReference } = created.json();
+    const draft = await startDraft([]);
+    const claim = () => app.inject({ method: "POST", url: `/api/v1/holds/${holdId}/claim`, payload: { draftId: draft.draftId, version: draft.version } });
+    expect((await saveProducts(stoppedHoldProducts)).statusCode).toBe(200);
+
+    const rejected = await claim();
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json().error).toMatchObject(offSaleError);
+    expect(await readDraft(draft.draftId)).toMatchObject({ state: "editing", version: draft.version, lines: [] });
+    const found = await app.inject(`/api/v1/holds/find?eventId=${eventId}&reference=${publicReference}`);
+    expect(found.statusCode).toBe(200);
+    expect(found.json()).toMatchObject({
+      holdId, state: "active", lines: expect.arrayContaining(lines.map((line) => expect.objectContaining(line))),
+    });
+    expect(found.json().lines).toHaveLength(lines.length);
+    expect(await inventory()).toMatchObject([{ remaining: 2, reserved: 1 }, { remaining: 2, reserved: 1 }]);
+
+    expect((await saveProducts(holdProducts)).statusCode).toBe(200);
+    const claimed = await claim();
+    expect(claimed.statusCode).toBe(200);
+    expect(claimed.json().lines).toMatchObject(lines);
+  });
+
   it("期首在庫と移動台帳を基準に取り置きを作成し、検索結果を画面用DTOで返す",async()=>{
     const db=openDatabase(); const app=buildApp({database:db});apps.push(app); await app.inject({method:"PUT",url:"/api/v1/events/hold-event/catalog",payload:trackedCatalog});
     expect(db.prepare("SELECT on_hand FROM inventory_balances WHERE event_id=? AND product_id=?").get("hold-event","hold-event:00000001")).toMatchObject({on_hand:10});
