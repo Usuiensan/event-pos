@@ -60,34 +60,43 @@ export function createHold(db: PosDatabase, input: HoldInput) {
     if (!lines.length || !input.actorId || !input.terminalId) throw new CheckoutError(400, "HOLD_INPUT_INVALID", "取り置き担当者・端末・明細が必要です");
 
     const holdId = uuidV7(); const now = new Date().toISOString(); const reference = allocatePublicReference(db, input.eventId, register.businessDate, register.sessionNo);
-    const stored: Array<{ productId: string; productCode: string; name: string; quantity: number; shortage: number }> = [];
+    const stored: Array<{ productId: string; productCode: string; name: string; quantity: number; shortage: number; reservesInventory: boolean }> = [];
     const claimedInCall = new Map<string, number>();
     for (const requested of lines) {
       if (!Number.isSafeInteger(requested.quantity) || requested.quantity < 1) throw new CheckoutError(400, "HOLD_QUANTITY_INVALID", "取り置き数は1以上の整数です");
-      const product = db.prepare("SELECT product_id,product_code,name,sale_state FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, requested.productCode) as { product_id: string; product_code: string; name: string; sale_state: string } | undefined;
+      const product = db.prepare("SELECT product_id,product_code,name,sale_state,provisional FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, requested.productCode) as { product_id: string; product_code: string; name: string; sale_state: string; provisional: number } | undefined;
       if (!product) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
-      const inventory = db.prepare(`SELECT json_extract(p.value,'$.inventory.openingQuantity') AS opening_quantity,
+      const reservesInventory = product.provisional !== 1;
+      const inventory = reservesInventory ? db.prepare(`SELECT json_extract(p.value,'$.inventory.openingQuantity') AS opening_quantity,
           COALESCE((SELECT SUM(quantity_delta) FROM inventory_movements WHERE event_id=? AND product_id=?),0) AS quantity_delta,
           COALESCE(b.reserved,0) AS reserved
         FROM event_catalogs c, json_each(c.catalog_json,'$.products') p
         LEFT JOIN inventory_balances b ON b.event_id=c.event_id AND b.product_id=?
-        WHERE c.event_id=? AND json_extract(p.value,'$.productCode')=?`).get(input.eventId, product.product_id, product.product_id, input.eventId, product.product_code) as { opening_quantity: number | null; quantity_delta: number; reserved: number } | undefined;
-      // 現行カタログに載っていない商品（再取込で削除された商品）は取り置きできない（F-103）。
-      // 照会に行がないと期首数量が不明で不足0と判定され、allowShortage なしでも成立してしまうため。
-      if (inventory === undefined) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
+        WHERE c.event_id=? AND json_extract(p.value,'$.productCode')=?`).get(input.eventId, product.product_id, product.product_id, input.eventId, product.product_code) as { opening_quantity: number | null; quantity_delta: number; reserved: number } | undefined : undefined;
+      // 現行カタログから削除された通常商品は取り置きできない（F-103）。
+      if (reservesInventory && !inventory) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
       if (product.sale_state !== "on_sale") throw new CheckoutError(409, "PRODUCT_OFF_SALE", "販売停止中の商品です", { productCode: requested.productCode });
-      const remaining = inventory?.opening_quantity === null || inventory === undefined ? null : Number(inventory.opening_quantity) + Number(inventory.quantity_delta);
+      const remaining = inventory && inventory.opening_quantity !== null ? Number(inventory.opening_quantity) + Number(inventory.quantity_delta) : null;
       const alreadyClaimed = claimedInCall.get(product.product_id) ?? 0;
       const shortage = remaining === null ? 0 : Math.max(0, requested.quantity - Math.max(0, remaining - Number(inventory?.reserved ?? 0) - alreadyClaimed));
       if (shortage && !input.allowShortage) throw new CheckoutError(409, "HOLD_STOCK_SHORTAGE", "在庫不足のため明示続行が必要です", { productCode: requested.productCode, shortage });
-      claimedInCall.set(product.product_id, alreadyClaimed + requested.quantity);
-      stored.push({ productId: product.product_id, productCode: product.product_code, name: product.name, quantity: requested.quantity, shortage });
+      if (reservesInventory) claimedInCall.set(product.product_id, alreadyClaimed + requested.quantity);
+      stored.push({ productId: product.product_id, productCode: product.product_code, name: product.name, quantity: requested.quantity, shortage, reservesInventory });
     }
     db.prepare("INSERT INTO holds(hold_id,event_id,business_session_id,business_date,session_no,public_reference,public_reference_display,state,created_by,terminal_id,created_at) VALUES (?,?,?,?,?,?,?,'active',?,?,?)").run(holdId,input.eventId,register.businessSessionId,register.businessDate,register.sessionNo,reference.raw,reference.display,input.actorId,input.terminalId,now);
-    for (const line of stored) { db.prepare("INSERT INTO hold_lines(hold_line_id,hold_id,product_id,product_code,product_name,quantity,created_at) VALUES (?,?,?,?,?,?,?)").run(uuidV7(),holdId,line.productId,line.productCode,line.name,line.quantity,now); db.prepare("UPDATE inventory_balances SET reserved=reserved+?,version=version+1 WHERE event_id=? AND product_id=?").run(line.quantity,input.eventId,line.productId); }
+    for (const line of stored) {
+      db.prepare("INSERT INTO hold_lines(hold_line_id,hold_id,product_id,product_code,product_name,quantity,reserves_inventory,created_at) VALUES (?,?,?,?,?,?,?,?)")
+        .run(uuidV7(), holdId, line.productId, line.productCode, line.name, line.quantity, Number(line.reservesInventory), now);
+      if (line.reservesInventory) {
+        db.prepare("UPDATE inventory_balances SET reserved=reserved+?,version=version+1 WHERE event_id=? AND product_id=?").run(line.quantity, input.eventId, line.productId);
+      }
+    }
     const printJobId = createHoldTicket(db,{holdId,reference:reference.raw,display:reference.display,terminalId:input.terminalId,actorId:input.actorId,createdAt:now,lines:stored}); db.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'hold_created','hold',?,?,?)").run(input.eventId,holdId,JSON.stringify({ actorId: input.actorId, terminalId: input.terminalId, allowShortage: !!input.allowShortage, lines: stored, printJobId }),now);
-    const hold = { holdId, publicReference: reference.raw, publicReferenceDisplay: reference.display, state: "active" as const, lines: stored, printJobId };
-    if (!source) return { hold, replayed: false };
+    if (!source) {
+      const lines = stored.map(({ reservesInventory: _reservesInventory, ...line }) => line);
+      const hold = { holdId, publicReference: reference.raw, publicReferenceDisplay: reference.display, state: "active" as const, lines, printJobId };
+      return { hold, replayed: false };
+    }
 
     db.prepare("INSERT INTO hold_draft_creations(draft_id,draft_version,hold_id,print_job_id) VALUES (?,?,?,?)")
       .run(source.draftId, source.version, holdId, printJobId);
@@ -150,7 +159,10 @@ export function releaseHold(db: PosDatabase, holdId: string, actorId: string, re
   db.exec("BEGIN IMMEDIATE"); try {
     const hold = db.prepare("SELECT event_id,state FROM holds WHERE hold_id=?").get(holdId) as { event_id: string; state: string } | undefined;
     if (!hold) throw new CheckoutError(404, "HOLD_NOT_FOUND", "取り置きが見つかりません"); if (hold.state !== "active") throw new CheckoutError(409, "HOLD_NOT_RELEASABLE", "この取り置きは解除できません");
-    for (const line of db.prepare("SELECT product_id,quantity FROM hold_lines WHERE hold_id=?").all(holdId) as Array<{ product_id: string; quantity: number }>) db.prepare("UPDATE inventory_balances SET reserved=reserved-?,version=version+1 WHERE event_id=? AND product_id=? AND reserved>=?").run(line.quantity,hold.event_id,line.product_id,line.quantity);
+    const lines = db.prepare("SELECT product_id,quantity FROM hold_lines WHERE hold_id=? AND reserves_inventory=1").all(holdId) as Array<{ product_id: string; quantity: number }>;
+    for (const line of lines) {
+      db.prepare("UPDATE inventory_balances SET reserved=reserved-?,version=version+1 WHERE event_id=? AND product_id=? AND reserved>=?").run(line.quantity, hold.event_id, line.product_id, line.quantity);
+    }
     db.prepare("UPDATE holds SET state='released',released_by=?,released_at=?,release_reason=? WHERE hold_id=?").run(actorId,new Date().toISOString(),reason.trim(),holdId);
     db.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'hold_released','hold',?,?,?)").run(hold.event_id,holdId,JSON.stringify({actorId,reason:reason.trim()}),new Date().toISOString()); db.exec("COMMIT"); return { holdId,state:"released" as const };
   } catch(error) { db.exec("ROLLBACK"); throw error; }

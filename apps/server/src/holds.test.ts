@@ -171,6 +171,77 @@ describe("登録明細からの取り置き", () => {
   });
 });
 
+describe("仮商品を含む取り置き（F-136）", () => {
+  const productCode = "4901234567894";
+  const regularProduct = holdProducts[0]!;
+
+  async function prepareProvisionalHold() {
+    const fixture = await prepareDraftForHold([regularProduct]);
+    const { app, db, eventId, startDraft, submit, saveProducts, submitLines } = fixture;
+    const draft = await startDraft();
+    const added = await app.inject({
+      method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/unregistered-lines`,
+      headers: { "if-match": String(draft.version) }, payload: { productCode, priceInclTax: 500, taxRate: 10 },
+    });
+    expect(added.statusCode).toBe(201);
+    const created = await submit(added.json<SaleDraftDto>());
+    expect(created.statusCode, created.body).toBe(201);
+    const hold = created.json();
+    const balance = (code: string) => db.prepare("SELECT on_hand, reserved FROM inventory_balances WHERE event_id=? AND product_id=?").get(eventId, `${eventId}:${code}`);
+    const registerAndReserve = async () => {
+      const saved = await saveProducts([regularProduct, { ...regularProduct, productCode, name: "正式登録商品" }]);
+      expect(saved.statusCode).toBe(200);
+      const otherHold = await submitLines([{ productCode, quantity: 1 }]);
+      expect(otherHold.statusCode).toBe(201);
+      expect(balance(productCode)).toEqual({ on_hand: 2, reserved: 1 });
+    };
+    return { ...fixture, hold, sourceDraftId: draft.draftId, balance, registerAndReserve };
+  }
+
+  it("通常商品と仮商品を取り置きにし、正式登録後の解除でも別の取り置きの引当を保つ", async () => {
+    const { app, hold, sourceDraftId, readDraft, balance, registerAndReserve } = await prepareProvisionalHold();
+    expect(await readDraft(sourceDraftId)).toMatchObject({ state: "canceled" });
+    expect(hold.lines).toHaveLength(2);
+    expect(hold.lines).toEqual(expect.arrayContaining([
+      { productCode: regularProduct.productCode, name: regularProduct.name, quantity: 1 },
+      { productCode, name: `未登録商品 ${productCode}`, quantity: 1 },
+    ]));
+    const ticket = await app.inject({ url: `/api/v1/print-jobs/${hold.printJobId}` });
+    expect(ticket.statusCode).toBe(200);
+    expect(ticket.json()).toMatchObject({ documentType: "hold_ticket", state: "pending" });
+    expect(balance(regularProduct.productCode)).toEqual({ on_hand: 2, reserved: 1 });
+    expect(balance(productCode)).toEqual({ on_hand: 0, reserved: 0 });
+
+    await registerAndReserve();
+    const released = await app.inject({ method: "POST", url: `/api/v1/holds/${hold.holdId}/release`, payload: { reason: "来場取消" } });
+    expect(released.statusCode).toBe(200);
+    expect(released.json()).toMatchObject({ state: "released" });
+    expect(balance(regularProduct.productCode)).toEqual({ on_hand: 2, reserved: 0 });
+    expect(balance(productCode)).toEqual({ on_hand: 2, reserved: 1 });
+  });
+
+  it.each([
+    { scenario: "仮商品のまま", register: false, onHandAfterSale: -1, reservedAfterSale: 0 },
+    { scenario: "正式登録後", register: true, onHandAfterSale: 1, reservedAfterSale: 1 },
+  ])("受取を確定し、販売した分の在庫移動を記録する（$scenario）", async ({ register, onHandAfterSale, reservedAfterSale }) => {
+    const { app, db, eventId, hold, startDraft, balance, registerAndReserve } = await prepareProvisionalHold();
+    if (register) await registerAndReserve();
+
+    const { draftId, version } = await startDraft([]);
+    const claimed = await app.inject({ method: "POST", url: `/api/v1/holds/${hold.holdId}/claim`, payload: { draftId, version } });
+    expect(claimed.statusCode, claimed.body).toBe(200);
+    const draftUrl = `/api/v1/sale-drafts/${draftId}`;
+    const paid = await app.inject({ method: "POST", url: `${draftUrl}/payments`, headers: { "if-match": String(claimed.json().version) }, payload: { kind: "credit" } });
+    expect(paid.statusCode).toBe(201);
+    const finalized = await app.inject({ method: "POST", url: `${draftUrl}/finalize`, headers: { "idempotency-key": "provisional-hold-pickup" }, payload: { version: paid.json().version } });
+    expect(finalized.statusCode, finalized.body).toBe(201);
+    expect(balance(regularProduct.productCode)).toEqual({ on_hand: 1, reserved: 0 });
+    expect(balance(productCode)).toEqual({ on_hand: onHandAfterSale, reserved: reservedAfterSale });
+    expect(db.prepare("SELECT type, quantity_delta FROM inventory_movements WHERE event_id=? AND product_id=?").all(eventId, `${eventId}:${productCode}`))
+      .toEqual([{ type: "sale", quantity_delta: -1 }]);
+  });
+});
+
 async function preparePickup() {
   const db = openDatabase();
   const app = buildApp({ database: db });

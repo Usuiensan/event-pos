@@ -1,6 +1,7 @@
 import type { PosDatabase } from "./db.js";
 
 export function applyHoldSchema(db: PosDatabase): void {
+  const reservesInventoryColumn = "reserves_inventory INTEGER NOT NULL DEFAULT 1 CHECK(reserves_inventory IN (0,1))";
   db.exec(`
     CREATE TABLE IF NOT EXISTS holds (
       hold_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, business_session_id TEXT,
@@ -14,6 +15,7 @@ export function applyHoldSchema(db: PosDatabase): void {
     CREATE TABLE IF NOT EXISTS hold_lines (
       hold_line_id TEXT PRIMARY KEY, hold_id TEXT NOT NULL, product_id TEXT NOT NULL,
       product_code TEXT NOT NULL, product_name TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity > 0),
+      ${reservesInventoryColumn},
       created_at TEXT NOT NULL, FOREIGN KEY(hold_id) REFERENCES holds(hold_id),
       FOREIGN KEY(product_id) REFERENCES event_products(product_id)
     );
@@ -35,7 +37,12 @@ export function applyHoldSchema(db: PosDatabase): void {
       FOREIGN KEY(hold_id) REFERENCES holds(hold_id)
     );
   `);
+  // 既存の取り置き明細は全数引当済みなので、既定値の1を使う。
+  const columns = db.prepare("PRAGMA table_info(hold_lines)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "reserves_inventory")) {
+    db.exec(`ALTER TABLE hold_lines ADD COLUMN ${reservesInventoryColumn}`);
+  }
   const now = new Date().toISOString();
-  db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES (10,?),(11,?) ON CONFLICT(version) DO NOTHING").run(now, now);
-  db.prepare("INSERT INTO app_metadata(key,value) VALUES ('schema_version','11') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+  db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES (10,?),(11,?),(12,?) ON CONFLICT(version) DO NOTHING").run(now, now, now);
+  db.prepare("INSERT INTO app_metadata(key,value) VALUES ('schema_version','12') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
 }
