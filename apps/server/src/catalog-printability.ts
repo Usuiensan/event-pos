@@ -9,6 +9,9 @@ import { findCp932UnprintableChars } from "@event-pos/escpos";
 export function validateCatalogPrintability(catalog: EventCatalog): void {
   const targets: Array<{ field: string; value: string | undefined }> = [];
   catalog.products.forEach((product, index) => {
+    // "{" は Code 128 のコードセット制御記号として解釈され、バーコードラベルに
+    // データとして表現できない（別商品のバーコードになる。F-129）。
+    if (product.productCode?.includes("{")) throw new Error(`products[${index}].productCodeにバーコードで表現できない文字が含まれています: { は Code 128 の制御記号として解釈されます`);
     targets.push({ field: `products[${index}].productCode`, value: product.productCode });
     targets.push({ field: `products[${index}].name（商品コード ${product.productCode}）`, value: product.name });
     targets.push({ field: `products[${index}].receiptNote（商品コード ${product.productCode}）`, value: product.receiptNote });

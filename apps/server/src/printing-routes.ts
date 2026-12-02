@@ -100,6 +100,8 @@ export function registerPrintingRoutes(app: FastifyInstance, options: { database
       const catalogRecord = getCatalog(options.database, eventId);
       const product = catalogRecord ? importEventCatalog(catalogRecord.catalogJson).products.find((candidate) => candidate.productCode === productCode) : undefined;
       if (!product) return error(reply, 404, "PRODUCT_NOT_FOUND", "商品が見つかりません");
+      // "{" は Code 128 の制御記号として解釈され、別商品のバーコードになるため発行しない（F-129）。
+      if (product.productCode.includes("{")) return error(reply, 422, "PRODUCT_BARCODE_INVALID", "商品コードにバーコードで表現できない文字が含まれています");
       if (/^\d{13}$/.test(product.productCode)) {
         const sum = product.productCode.slice(0, 12).split("").reduce((total, digit, index) => total + Number(digit) * (index % 2 === 0 ? 1 : 3), 0);
         if ((10 - (sum % 10)) % 10 !== Number(product.productCode[12])) return error(reply, 422, "PRODUCT_BARCODE_INVALID", "13桁の商品コードのJANチェックデジットが不正です");
