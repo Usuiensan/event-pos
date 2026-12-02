@@ -156,6 +156,56 @@ describe("durable checkout API", () => {
     expect(current.json()).toMatchObject({ state: "completed", completedTransactionId: finalizedA.json().transactionId });
   });
 
+  it.each([
+    { title: "呼戻後の中止が確定より後", recall: true, elapsedMs: 1 },
+    { title: "呼戻後の中止が確定と同時刻", recall: true, elapsedMs: 0 },
+    { title: "保留一覧から別会計を直接中止", recall: false, elapsedMs: 1 },
+  ])("$title のとき、再読込で顧客画面と同じ会計を返す（F-135）", async ({ recall, elapsedMs }) => {
+    const { app } = makeApp();
+    const registerUrl = "/api/v1/registers/register-1";
+    const eventId = catalog.eventId;
+    const startTime = Date.UTC(2026, 7, 2);
+    try {
+      vi.setSystemTime(startTime);
+      await installCatalog(app);
+      const draftA = await addLine(app, await startDraft(app), "00000001");
+      const draftUrl = `/api/v1/sale-drafts/${draftA.draftId}`;
+      const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } });
+      expect(parked.statusCode).toBe(201);
+
+      vi.setSystemTime(startTime + 1_000);
+      const draftB = await addLine(app, await startDraft(app), "00000002");
+      const paid = await addPayment(app, draftB, "cash", 108, 108);
+      const completed = await finalize(app, paid, "f135-completed");
+      expect(completed.statusCode).toBe(201);
+
+      vi.setSystemTime(startTime + 1_000 + elapsedMs);
+      let version = draftA.version + 1;
+      if (recall) {
+        const resumed = await app.inject({
+          method: "POST", url: `${registerUrl}/parked-drafts/resume`,
+          payload: { terminalId: "register-1", eventId, parkReference: parked.json().parkReference },
+        });
+        expect(resumed.statusCode).toBe(200);
+        expect(resumed.json().draftId).toBe(draftA.draftId);
+        version = resumed.json().version;
+      }
+      const canceled = await app.inject({ method: "DELETE", url: draftUrl, headers: { "if-match": String(version) } });
+      expect(canceled.statusCode).toBe(200);
+      expect(canceled.json()).toMatchObject({ state: "canceled", updatedAt: new Date(startTime + 1_000 + elapsedMs).toISOString() });
+
+      const expected = recall ? { draftId: draftA.draftId, state: "canceled" } : { draftId: draftB.draftId, state: "completed" };
+      const display = await app.inject(`/api/v1/customer-displays/customer-1?registerId=register-1&eventId=${eventId}`);
+      expect(display.statusCode).toBe(200);
+      expect(display.json()).toMatchObject({ ...expected, totals: { totalYen: recall ? 0 : 108 } });
+      const current = await app.inject(`${registerUrl}/sale-draft?eventId=${eventId}`);
+      expect(current.statusCode).toBe(200);
+      expect(current.json()).toMatchObject(recall ? expected : { ...expected, completedTransactionId: completed.json().transactionId });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 
   it("新しい営業では前営業の完了会計を顧客表示に出さず、空の射影を返す（F-087）", async () => {
     const { app } = makeApp();
