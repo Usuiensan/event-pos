@@ -29,8 +29,9 @@ export function shouldApplyProjection(currentVersion: number, incoming: Pick<Cus
   return incoming.version >= currentVersion;
 }
 
-// 顧客表示の射影が属する営業の識別情報。sessionOrder は「営業日:営業番号
-// （ゼロ埋め）」で、新しい営業ほど大きい。現金セッションIDだけでは新旧が分からない。
+// 顧客表示の射影が属する営業の識別情報。sessionOrder は「営業番号
+// （ゼロ埋め）:営業日」で、新しい営業ほど大きい。営業日が前へ戻る再開局でも
+// 作成順を保つため、営業番号を主キーにする（F-131）。現金セッションIDだけでは新旧が分からない。
 // exactOptionalPropertyTypes のため undefined の代入可を明示する。
 export type ProjectionSession = { cashSessionId?: string | undefined; sessionOrder?: string | undefined };
 
