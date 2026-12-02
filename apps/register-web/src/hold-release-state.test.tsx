@@ -1,4 +1,5 @@
 import { Children, isValidElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { buildApp } from "../../server/src/app.js";
 import { openDatabase } from "../../server/src/db.js";
@@ -44,7 +45,7 @@ function findInput(nodes: ReactNode): { onChange: (event: { target: { value: str
   return undefined;
 }
 
-it("取り置きを解除すると表示中の状態が解除済みになり、終端操作ボタンが無効化される (F-132)", async () => {
+it("販売停止品の受取拒否を表示し（F-134）、解除すると受取・解除ボタンが無効になる（F-132）", async () => {
   const db = openDatabase();
   const app = buildApp({ database: db });
   const eventId = "hold-release-state";
@@ -63,28 +64,32 @@ it("取り置きを解除すると表示中の状態が解除済みになり、�
     return new Response(response.body, { status: response.statusCode });
   });
   try {
-    await checkoutApi.saveCatalog(eventId, {
-      eventId, quickEntries: [],
-      products: [{ productCode, name: "新刊", priceInclTax: 500, taxRate: 10, saleState: "on_sale", inventory: { openingQuantity: 3 } }],
-    });
+    const product = { productCode, name: "新刊", priceInclTax: 500, taxRate: 10, saleState: "on_sale" as const, inventory: { openingQuantity: 3 } };
+    await checkoutApi.saveCatalog(eventId, { eventId, quickEntries: [], products: [product] });
     await openRegisterForTest(app, eventId, businessDate, registerId);
     const empty = await checkoutApi.createDraft(registerId, { eventId, businessDate, terminalId: registerId, staffId: "001" });
     const draft = await checkoutApi.addLine(empty.draftId, empty.version, productCode, 1);
     const created = await checkoutApi.createHold({ eventId, registerId, terminalId: registerId, draftId: draft.draftId, version: draft.version });
+    const pickup = await checkoutApi.createDraft(registerId, { eventId, businessDate, terminalId: registerId, staffId: "001" });
+    await checkoutApi.saveCatalog(eventId, { eventId, quickEntries: [], products: [{ ...product, saleState: "off_sale" }] });
 
     const onDraft = vi.fn();
     const view = (current: CheckoutDraft | null) => { hooks.cursor = 0; return HoldOperations({ eventId, registerId, terminalId: registerId, draft: current, isManager: true, onDraft, onClose: vi.fn() }); };
 
-    findInput(view(null))!.onChange({ target: { value: created.publicReference } });
-    findButton(view(null), "検索・読取")!.onClick();
-    await vi.waitFor(() => expect(findButton(view(null), "取り置きを解除")?.disabled).toBe(false));
-    expect(findButton(view(null), "受取会計へ追加")?.disabled).toBe(false);
+    findInput(view(pickup))!.onChange({ target: { value: created.publicReference } });
+    findButton(view(pickup), "検索・読取")!.onClick();
+    await vi.waitFor(() => expect(findButton(view(pickup), "受取会計へ追加")?.disabled).toBe(false));
 
-    findButton(view(null), "取り置きを解除")!.onClick();
+    findButton(view(pickup), "受取会計へ追加")!.onClick();
+    await vi.waitFor(() => expect(renderToStaticMarkup(view(pickup))).toMatch(/<p role="alert"[^>]*>販売停止中の商品です<\/p>/));
+    expect(onDraft).not.toHaveBeenCalled();
+    expect(findButton(view(pickup), "取り置きを解除")?.disabled).toBe(false);
+
+    findButton(view(pickup), "取り置きを解除")!.onClick();
     // busy の過渡状態ではなく、成功メッセージ（state 配列の message）が出るまで待つ
     await vi.waitFor(() => expect(hooks.states[5]).toBe("取り置きを解除しました"));
-    expect(findButton(view(null), "取り置きを解除")?.disabled).toBe(true);
-    expect(findButton(view(null), "受取会計へ追加")?.disabled).toBe(true);
+    expect(findButton(view(pickup), "取り置きを解除")?.disabled).toBe(true);
+    expect(findButton(view(pickup), "受取会計へ追加")?.disabled).toBe(true);
     expect(db.prepare("SELECT state FROM holds").all()).toEqual([{ state: "released" }]);
   } finally {
     vi.unstubAllGlobals();
