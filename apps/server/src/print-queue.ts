@@ -201,8 +201,8 @@ export class PersistentPrintQueue {
     const updatedAt = now.toISOString();
     const operationId = String(operation.operation_id);
     const jobId = String(operation.payload_ref);
-    // 状態取得中の手動再開や新しい印刷試行には、取得した状態を適用しない。
-    const offlineCheck = "WHERE operation_id=? AND block_reason='device_offline' AND attempt_count=? AND available_at=?";
+    // 状態確認中に取消・手動再開・再試行があれば、古い応答を適用しない。
+    const offlineCheck = "WHERE operation_id=? AND state IN ('pending','retry_wait') AND block_reason='device_offline' AND attempt_count=? AND available_at=?";
     const match = [operationId, Number(operation.attempt_count), String(operation.available_at)] as const;
     if (readiness === "ready") {
       let resumed = false;

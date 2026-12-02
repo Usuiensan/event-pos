@@ -330,6 +330,47 @@ describe("persistent print queue", () => {
       expect(accept.mock.calls.map(([job]) => job.jobId)).toEqual(["head", "head", "tail"]);
       expect(db.prepare("SELECT action FROM audit_log WHERE entity_type='printer_operation'").all()).toEqual([{ action: "printer_resume" }]);
     });
+
+    it.each(["ready", "paper_out", "cover_open", "offline"] as const)("接続確認中に取り消すと、応答が %s でも後続だけを送る（F-133）", async (status) => {
+      const { db, queue, ready, getStatus, accept, advance, operation } = await waitForConnection();
+      const app = Fastify();
+      registerPrintingRoutes(app, { database: db, queue });
+      let startProbe!: () => void;
+      let finishProbe!: (observation: typeof ready) => void;
+      const probeStarted = new Promise<void>((resolve) => { startProbe = resolve; });
+      const probeResult = new Promise<typeof ready>((resolve) => { finishProbe = resolve; });
+      getStatus.mockImplementationOnce(() => {
+        startProbe();
+        return probeResult;
+      });
+      const observations: Record<typeof status, typeof ready> = {
+        ready,
+        paper_out: { ...ready, paper: { support: "supported", value: "empty" } },
+        cover_open: { ...ready, coverOpen: { support: "supported", value: true } },
+        offline: { ...ready, reachable: { support: "supported", value: false } },
+      };
+      advance(5_000);
+      queue.trigger();
+      try {
+        await probeStarted;
+        const response = await app.inject({ method: "POST", url: "/api/v1/print-jobs/head/cancel" });
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({ state: "canceled", deliveryCertainty: "not_sent" });
+        const canceledOperation = operation();
+        finishProbe(observations[status]);
+        await queue.waitForIdle();
+
+        expect(getPrintJob(db, "head")).toEqual(response.json());
+        expect(db.prepare("SELECT state FROM printer_operations WHERE payload_ref='head'").get()).toEqual({ state: "canceled" });
+        expect(operation()).toEqual(canceledOperation);
+        expect(accept.mock.calls.map(([job]) => job.jobId)).toEqual(["head", "tail"]);
+        expect(getPrintJob(db, "tail")).toMatchObject({ state: "completed", deliveryCertainty: "accepted" });
+        expect(db.prepare("SELECT action FROM audit_log WHERE action='printer_auto_resume'").all()).toEqual([]);
+      } finally {
+        finishProbe(ready);
+        await app.close();
+      }
+    });
   });
 
   it("送信開始の記録に失敗すると未送信で停止し、責任者の再開後に先頭から送る", async () => {
