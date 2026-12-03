@@ -292,14 +292,21 @@ export function getRegisterSaleDraft(db: PosDatabase, registerId: string, eventI
   if (current) {
     // 保留一覧で別会計を中止した場合は顧客表示が更新されない（F-106）。
     // 顧客表示に反映された中止だけを復元候補にし、確定と同時刻なら中止を優先する。
+    // 保留と確定が同時刻なら、顧客表示に反映されている保留を優先する（F-149）。
     const row = db.prepare(`SELECT d.draft_id FROM sale_drafts d
       LEFT JOIN transactions t ON t.transaction_id=d.completed_transaction_id
       LEFT JOIN customer_display_states s ON s.register_id=d.register_id AND s.cash_session_id=d.cash_session_id
       WHERE d.register_id=? AND d.cash_session_id=?
         AND (d.state<>'canceled' OR d.draft_id=json_extract(s.public_projection_json,'$.draftId'))
       ORDER BY CASE WHEN d.state IN ('editing','payment','finalizing') THEN 0 ELSE 1 END,
-        CASE WHEN d.state='canceled' THEN d.updated_at ELSE COALESCE(t.created_at, d.created_at) END DESC,
-        (d.state='canceled') DESC, t.rowid DESC, d.created_at DESC, d.rowid DESC LIMIT 1`)
+        CASE d.state
+          WHEN 'canceled' THEN d.updated_at
+          WHEN 'parked' THEN d.parked_at
+          ELSE COALESCE(t.created_at, d.created_at)
+        END DESC,
+        (d.state='canceled') DESC,
+        CASE WHEN d.state='parked' AND d.draft_id=json_extract(s.public_projection_json,'$.draftId') THEN 1 ELSE 0 END DESC,
+        t.rowid DESC, d.created_at DESC, d.rowid DESC LIMIT 1`)
       .get(registerId, current.session_id) as { draft_id: string } | undefined;
     return row ? getSaleDraft(db, row.draft_id) : undefined;
   }

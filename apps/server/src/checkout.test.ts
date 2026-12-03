@@ -159,6 +159,75 @@ describe("durable checkout API", () => {
   });
 
   it.each([
+    { title: "別会計の確定後に再保留する", finalizeFirst: true, elapsedMs: 1 },
+    { title: "別会計の確定直後に同時刻で再保留する", finalizeFirst: true, elapsedMs: 0 },
+    { title: "再保留後に別会計を確定する", finalizeFirst: false, elapsedMs: 1 },
+    { title: "再保留の直後に同時刻で別会計を確定する", finalizeFirst: false, elapsedMs: 0 },
+  ])("$title場合、レジの再読込で最後に操作した会計を返す（F-149）", async ({ finalizeFirst, elapsedMs }) => {
+    const { app } = makeApp();
+    const eventId = catalog.eventId;
+    const terminalId = "register-1";
+    const registerUrl = `/api/v1/registers/${terminalId}`;
+    const startTime = Date.UTC(2026, 7, 2);
+    const park = async (draft: { draftId: string; version: number }) => {
+      const response = await app.inject({
+        method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`,
+        headers: { "if-match": String(draft.version) }, payload: { terminalId },
+      });
+      expect(response.statusCode).toBe(201);
+      return response.json();
+    };
+    const completeSale = async () => {
+      const draftB = await addLine(app, await startDraft(app));
+      const paid = await addPayment(app, draftB, "cash", 110, 110);
+      const response = await finalize(app, paid, "f149-sale-b");
+      expect(response.statusCode).toBe(201);
+      return { draftId: draftB.draftId, completedTransactionId: response.json().transactionId };
+    };
+    const getCurrent = () => app.inject(`${registerUrl}/sale-draft?eventId=${eventId}`);
+
+    try {
+      vi.setSystemTime(startTime);
+      await installCatalog(app, { ...catalog, autoDiscountRules: [] });
+      const draftA = await addLine(app, await startDraft(app));
+      const parked = await park(draftA);
+
+      vi.setSystemTime(startTime + 1_000);
+      const completedBeforeRepark = finalizeFirst ? await completeSale() : undefined;
+      if (finalizeFirst) vi.setSystemTime(startTime + 1_000 + elapsedMs);
+
+      const resumed = await app.inject({
+        method: "POST", url: `${registerUrl}/parked-drafts/resume`,
+        payload: { terminalId, eventId, parkReference: parked.parkReference },
+      });
+      expect(resumed.statusCode).toBe(200);
+      expect(resumed.json().draftId).toBe(draftA.draftId);
+      await park(await addLine(app, resumed.json()));
+
+      if (!finalizeFirst) vi.setSystemTime(startTime + 1_000 + elapsedMs);
+      const completed = completedBeforeRepark ?? await completeSale();
+      const expected = finalizeFirst
+        ? { draftId: draftA.draftId, state: "parked", totalYen: 220 }
+        : { draftId: completed.draftId, state: "completed", totalYen: 110 };
+      const display = await app.inject(`/api/v1/customer-displays/customer-1?registerId=${terminalId}&eventId=${eventId}`);
+      expect(display.statusCode).toBe(200);
+      expect(display.json()).toMatchObject({ draftId: expected.draftId, state: expected.state, totals: { totalYen: expected.totalYen } });
+
+      const current = await getCurrent();
+      expect(current.statusCode).toBe(200);
+      expect(current.json()).toMatchObject({ draftId: expected.draftId, state: expected.state, calculation: { totalYen: expected.totalYen } });
+      if (!finalizeFirst) expect(current.json().completedTransactionId).toBe(completed.completedTransactionId);
+
+      const editing = await addLine(app, await startDraft(app));
+      const currentWithEditing = await getCurrent();
+      expect(currentWithEditing.statusCode).toBe(200);
+      expect(currentWithEditing.json()).toMatchObject({ draftId: editing.draftId, state: "editing" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
     { title: "呼戻後の中止が確定より後", recall: true, elapsedMs: 1 },
     { title: "呼戻後の中止が確定と同時刻", recall: true, elapsedMs: 0 },
     { title: "保留一覧から別会計を直接中止", recall: false, elapsedMs: 1 },
