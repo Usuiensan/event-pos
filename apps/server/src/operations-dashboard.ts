@@ -47,7 +47,7 @@ export function registerOperationsDashboard(app: FastifyInstance, options: { dat
       EXISTS(SELECT 1 FROM hold_lines l
         JOIN inventory_balances i ON i.event_id=h.event_id AND i.product_id=l.product_id
         JOIN json_each((SELECT catalog_json FROM event_catalogs WHERE event_id=h.event_id),'$.products') p ON json_extract(p.value,'$.productCode')=l.product_code
-        WHERE l.hold_id=h.hold_id AND json_extract(p.value,'$.inventory.openingQuantity') IS NOT NULL
+        WHERE l.hold_id=h.hold_id AND l.reserves_inventory = 1 AND json_extract(p.value,'$.inventory.openingQuantity') IS NOT NULL
           AND (CAST(json_extract(p.value,'$.inventory.openingQuantity') AS INTEGER)
             + COALESCE((SELECT SUM(quantity_delta) FROM inventory_movements m WHERE m.event_id=h.event_id AND m.product_id=l.product_id),0)
             - i.reserved) < 0) AS shortage
