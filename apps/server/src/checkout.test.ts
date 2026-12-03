@@ -6,6 +6,8 @@ import { buildApp } from "./app.js";
 import { openDatabase, type PosDatabase } from "./db.js";
 import { openRegisterForTest, signInForTest } from "./test-support.js";
 
+const { summarizePayments } = await vi.importActual<{ summarizePayments(payments: unknown[]): unknown }>("../../register-web/src/payment-summary.js");
+
 const apps: FastifyInstance[] = [];
 afterEach(async () => { while (apps.length) await apps.pop()!.close(); });
 
@@ -465,6 +467,62 @@ describe("durable checkout API", () => {
     ]);
   });
 
+  it("現金以外の預りを拒否し、同じ下書きで預りなしのクレジット会計を確定できる（F-146）", async () => {
+    const { app, db } = makeApp();
+    await installCatalog(app);
+    const draft = await addLine(app, await startDraft(app));
+    const url = `/api/v1/sale-drafts/${draft.draftId}`;
+
+    for (const [kind, tenderedYen] of [["credit", 500], ["accounts_receivable", 0], ["no_charge", 500]] as const) {
+      const rejected = await app.inject({
+        method: "POST", url: `${url}/payments`, headers: { "if-match": String(draft.version) },
+        payload: { kind, amountYen: 110, tenderedYen },
+      });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().error.code).toBe("INVALID_PAYMENT");
+    }
+    expect((await app.inject(url)).json()).toMatchObject({ version: draft.version, state: draft.state, payments: [] });
+    expect(db.prepare("SELECT payment_id FROM draft_payments WHERE draft_id=?").all(draft.draftId)).toEqual([]);
+
+    const paid = await addPayment(app, draft, "credit", 110);
+    const confirmed = await finalize(app, paid, "f146-credit");
+    expect(confirmed.statusCode).toBe(201);
+    const { transactionId, printJobId } = confirmed.json();
+
+    const transaction = await app.inject(`/api/v1/transactions/${transactionId}`);
+    expect(transaction.statusCode).toBe(200);
+    expect(transaction.json().payments).toMatchObject([{ kind: "credit", amountYen: 110, tenderedYen: null, changeYen: null }]);
+    const { receipt_snapshot_json } = db.prepare("SELECT receipt_snapshot_json FROM print_jobs WHERE job_id=?").get(printJobId) as { receipt_snapshot_json: string };
+    expect(JSON.parse(receipt_snapshot_json)).toMatchObject({
+      tenderedYen: null, changeYen: null, payments: [{ tenderedYen: null, changeYen: null }],
+    });
+    const customer = await app.inject("/api/v1/customer-displays/register-1");
+    expect(customer.statusCode).toBe(200);
+    expect(customer.json().payment).toEqual({ state: "completed", kinds: ["credit"] });
+    const completed = (await app.inject(url)).json();
+    expect(completed.state).toBe("completed");
+    expect(summarizePayments(completed.payments)).toEqual({ tenderedYen: 0, changeYen: 0, hasTendered: false });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM cash_movements WHERE transaction_id=?").get(transactionId)).toEqual({ count: 0 });
+  });
+
+  it("既存の非現金下書きに残る預りと釣銭を確定記録へ引き継がない（F-146）", async () => {
+    const { app, db } = makeApp();
+    await installCatalog(app);
+    const draft = await addPayment(app, await addLine(app, await startDraft(app)), "credit", 110);
+    db.prepare("UPDATE draft_payments SET tendered_yen=500, change_yen=390 WHERE draft_id=?").run(draft.draftId);
+
+    const fetched = await app.inject(`/api/v1/sale-drafts/${draft.draftId}`);
+    expect(fetched.statusCode).toBe(200);
+    const restored = fetched.json();
+    expect(restored.version).toBe(draft.version);
+    expect(restored.payments).toEqual(draft.payments);
+
+    const confirmed = await finalize(app, restored, "f146-existing-draft");
+    expect(confirmed.statusCode).toBe(201);
+    expect(db.prepare("SELECT kind, amount_yen, tendered_yen, change_yen FROM payments WHERE transaction_id=?").all(confirmed.json().transactionId))
+      .toEqual([{ kind: "credit", amount_yen: 110, tendered_yen: null, change_yen: null }]);
+  });
+
   it("複合支払では顧客射影・レシートの預りと釣銭が記録の合計と一致する（F-075）", async () => {
     const { app, db } = makeApp();
     const product = { ...catalog.products[0]!, priceInclTax: 100 };
@@ -478,8 +536,8 @@ describe("durable checkout API", () => {
       const response = await finalize(app, draft, key);
       expect(response.statusCode).toBe(201);
       const projection = (await app.inject({ url: `/api/v1/customer-displays/${registerId}?registerId=${registerId}` })).json();
-      const snapshotRow = db.prepare("SELECT receipt_snapshot_json FROM print_jobs WHERE document_type='receipt' ORDER BY created_at DESC, job_id DESC LIMIT 1").get() as { receipt_snapshot_json: string };
-      return { projection, snapshot: JSON.parse(snapshotRow.receipt_snapshot_json) };
+      const snapshotRow = db.prepare("SELECT receipt_snapshot_json FROM print_jobs WHERE job_id=?").get(response.json().printJobId) as { receipt_snapshot_json: string };
+      return { projection, snapshot: JSON.parse(snapshotRow.receipt_snapshot_json), summary: summarizePayments(draft.payments) };
     };
 
     // A: クレジット40 → 現金60（預り100）。記録の釣銭は40。
@@ -492,10 +550,11 @@ describe("durable checkout API", () => {
     expect(b.projection.payment).toMatchObject({ state: "completed", tenderedYen: 100, changeYen: 40 });
     expect(b.snapshot).toMatchObject({ tenderedYen: 100, changeYen: 40 });
 
-    // C: 現金行が複数（30・預り50 と 70・預り100）。最初の行だけではなく全行の合計。
-    const c = await runScenario("register-f075-c", "f075-c", [{ kind: "cash", amountYen: 30, tenderedYen: 50 }, { kind: "cash", amountYen: 70, tenderedYen: 100 }]);
-    expect(c.projection.payment).toMatchObject({ state: "completed", tenderedYen: 150, changeYen: 50 });
-    expect(c.snapshot).toMatchObject({ tenderedYen: 150, changeYen: 50 });
+    // C: 現金2行の預りと釣銭を、クレジットとの複合支払でも合計する。
+    const c = await runScenario("register-f075-c", "f075-c", [{ kind: "cash", amountYen: 30, tenderedYen: 50 }, { kind: "credit", amountYen: 20 }, { kind: "cash", amountYen: 50, tenderedYen: 80 }]);
+    expect(c.projection.payment).toMatchObject({ state: "completed", tenderedYen: 130, changeYen: 50 });
+    expect(c.snapshot).toMatchObject({ tenderedYen: 130, changeYen: 50 });
+    expect(c.summary).toEqual({ tenderedYen: 130, changeYen: 50, hasTendered: true });
 
     const recorded = db.prepare("SELECT SUM(change_yen) AS change_sum FROM payments").get() as { change_sum: number };
     expect(recorded.change_sum).toBe(40 + 40 + 50);

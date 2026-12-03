@@ -135,6 +135,10 @@ function readPayments(db: PosDatabase, draftId: string): DraftPaymentDto[] {
 }
 
 function draftPaymentFromRow(row: Record<string, unknown>): DraftPaymentDto {
+  return paymentFromRow(row.kind === "cash" ? row : { ...row, tendered_yen: null, change_yen: null });
+}
+
+function paymentFromRow(row: Record<string, unknown>): DraftPaymentDto {
   return { paymentId: String(row.payment_id), sequence: Number(row.sequence), kind: row.kind as PaymentKind, amountYen: Number(row.amount_yen), ...(row.tendered_yen === null ? {} : { tenderedYen: Number(row.tendered_yen) }), ...(row.change_yen === null ? {} : { changeYen: Number(row.change_yen) }), ...(row.reference_note ? { referenceNote: String(row.reference_note) } : {}) };
 }
 
@@ -490,6 +494,7 @@ export function cancelDraftLine(db: PosDatabase, draftId: string, lineId: string
 export function addDraftPayment(db: PosDatabase, draftId: string, version: number, input: { kind: PaymentKind; amountYen?: number; tenderedYen?: number; referenceNote?: string }): SaleDraftDto {
   const kinds: PaymentKind[] = ["cash", "credit", "accounts_receivable", "no_charge"];
   if (!kinds.includes(input.kind)) throw new CheckoutError(400, "INVALID_PAYMENT_KIND", "支払方法が不正です");
+  if (input.kind !== "cash" && input.tenderedYen !== undefined) throw new CheckoutError(400, "INVALID_PAYMENT", "預り金を指定できるのは現金支払いだけです");
   return immediate(db, () => {
     const row = draftRow(db, draftId); assertMutable(db, row, version);
     const lines = readLines(db, draftId);
@@ -804,7 +809,7 @@ function readCompletedSale(db: PosDatabase, transactionId: string): Pick<SaleDra
   }));
   return {
     lines,
-    payments: readTransactionPayments(db, transactionId).map(draftPaymentFromRow),
+    payments: readTransactionPayments(db, transactionId).map(paymentFromRow),
     calculation: { ...transactionTotals(transaction), lines: calculatedLines, discounts, taxSummaries: readTransactionTaxes(db, transactionId) },
   };
 }
