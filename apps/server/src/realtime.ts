@@ -116,7 +116,7 @@ function currentAgeRequest(db: PosDatabase, registerId: string, eventId: string)
       JOIN business_sessions b ON b.business_session_id=c.business_session_id AND b.event_id=d.event_id
       WHERE d.register_id=? AND d.event_id=? AND c.cashbox_id=d.register_id
         AND b.state='open' AND c.state='open' AND c.opening_yen IS NOT NULL
-    ) ORDER BY requested_at DESC, rowid DESC LIMIT 1`).get(registerId, registerId, eventId);
+    ) ORDER BY rowid DESC LIMIT 1`).get(registerId, registerId, eventId);
 }
 
 function createAgeRequest(db: PosDatabase, registerId: string, draftId: string, minimumAge: 18 | 20): Record<string, unknown> {

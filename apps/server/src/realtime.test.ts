@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "./app.js";
 import { openDatabase } from "./db.js";
@@ -329,5 +329,33 @@ describe("顧客画面realtime境界", () => {
     // 再開後の要求は canceled で、requested には戻らない
     expect(db.prepare("SELECT state FROM age_confirmation_requests WHERE request_id=?").get(requestId)).toEqual({ state: "canceled" });
     expect((await app.inject(statusUrl)).json().ageConfirmation).toMatchObject({ requestId, draftId: draft.draftId, minimumAge: 18, state: "canceled" });
+  });
+
+  it("時計が戻っても新しい年齢確認要求が顧客画面に表示される（F-148）", async () => {
+    const { app, draft } = await setup();
+    const registerUrl = "/api/v1/registers/register-1";
+    const statusUrl = `${registerUrl}/customer-display-status?eventId=${catalog.eventId}`;
+    try {
+      vi.setSystemTime(Date.parse("2026-08-02T10:01:00.000Z"));
+      const first = await app.inject({ method: "POST", url: `${registerUrl}/age-confirmation-requests`, payload: { draftId: draft.draftId, minimumAge: 18 } });
+      expect(first.statusCode).toBe(201);
+      const firstId = first.json().requestId;
+      expect((await app.inject({ method: "DELETE", url: `${registerUrl}/age-confirmation-requests/${firstId}` })).statusCode).toBe(204);
+      // 時計を1分戻して新しい要求を作る。requested_at だけでは古い取消済み要求が勝ってしまう。
+      vi.setSystemTime(Date.parse("2026-08-02T10:00:00.000Z"));
+      const second = await app.inject({ method: "POST", url: `${registerUrl}/age-confirmation-requests`, payload: { draftId: draft.draftId, minimumAge: 20 } });
+      expect(second.statusCode).toBe(201);
+      const secondId = second.json().requestId;
+      expect(secondId).not.toBe(firstId);
+      const shown = (await app.inject(statusUrl)).json().ageConfirmation;
+      expect(shown).toMatchObject({ requestId: secondId, draftId: draft.draftId, minimumAge: 20, state: "requested" });
+      // 新しい要求に顧客が応答できること。
+      expect((await app.inject({ method: "POST", url: "/api/v1/customer-displays/customer-1/age-confirmations", payload: { registerId: "register-1", requestId: secondId, response: "yes" } })).statusCode).toBe(201);
+      // 最新要求を取り消したら、その ID の canceled が返ること。
+      expect((await app.inject({ method: "DELETE", url: `${registerUrl}/age-confirmation-requests/${secondId}` })).statusCode).toBe(204);
+      expect((await app.inject(statusUrl)).json().ageConfirmation).toMatchObject({ requestId: secondId, draftId: draft.draftId, minimumAge: 20, state: "canceled" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
