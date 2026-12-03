@@ -117,7 +117,7 @@ describe("顧客画面realtime境界", () => {
     const displayUrl = "/api/v1/customer-displays/customer-1?registerId=register-1";
     const addedA = await app.inject({ method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
     expect(addedA.statusCode).toBe(201);
-    const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } });
+    const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(addedA.json().version) }, payload: { terminalId: "register-1" } });
     expect(parked.statusCode).toBe(201);
     const draftB = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId: catalog.eventId, staffId: "staff-1", terminalId: "register-1", businessDate: "2026-08-02" } })).json();
     expect(draftB.draftId).not.toBe(draft.draftId);
@@ -177,7 +177,7 @@ describe("顧客画面realtime境界", () => {
     const registerUrl = "/api/v1/registers/register-1";
     const added = await app.inject({ method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
     expect(added.statusCode).toBe(201);
-    expect((await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } })).statusCode).toBe(201);
+    expect((await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(added.json().version) }, payload: { terminalId: "register-1" } })).statusCode).toBe(201);
     const parked = (await app.inject(draftUrl)).json();
     const next = await app.inject({ method: "POST", url: `${registerUrl}/sale-drafts`, payload: { eventId: catalog.eventId, staffId: "staff-1", businessDate: "2026-08-02" } });
     expect(next.statusCode).toBe(201);
@@ -194,7 +194,7 @@ describe("顧客画面realtime境界", () => {
     const statusUrl = `${registerUrl}/customer-display-status?eventId=${catalog.eventId}`;
     const added = await app.inject({ method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
     expect(added.statusCode).toBe(201);
-    const parkedResponse = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } });
+    const parkedResponse = await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(added.json().version) }, payload: { terminalId: "register-1" } });
     expect(parkedResponse.statusCode).toBe(201);
     const next = await app.inject({ method: "POST", url: `${registerUrl}/sale-drafts`, payload: { eventId: catalog.eventId, staffId: "staff-1", businessDate: "2026-08-02" } });
     expect(next.statusCode).toBe(201);
@@ -237,7 +237,7 @@ describe("顧客画面realtime境界", () => {
     const before = (await app.inject(displayUrl)).json();
     expect(before.lines).toHaveLength(1);
 
-    const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } });
+    const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(verified.json().version) }, payload: { terminalId: "register-1" } });
     expect(parked.statusCode).toBe(201);
     expect((await app.inject(displayUrl)).json()).toMatchObject({ draftId: draft.draftId, state: "parked", lines: before.lines, totals: { totalYen: 100 } });
     const canceled = (await app.inject(statusUrl)).json().ageConfirmation;

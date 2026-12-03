@@ -399,7 +399,7 @@ describe("取り置き",()=>{
     expect(pickup.statusCode).toBe(200);
     const draftUrl = `/api/v1/sale-drafts/${draftId}`;
     if (state === "parked") {
-      const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: registerId } });
+      const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(pickup.json().version) }, payload: { terminalId: registerId } });
       expect(parked.statusCode).toBe(201);
     }
 
@@ -429,7 +429,7 @@ describe("取り置き",()=>{
     const draftUrl = `/api/v1/sale-drafts/${draft.draftId}`;
     let version = draft.version;
     if (state === "parked") {
-      const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } });
+      const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(version) }, payload: { terminalId: "register-1" } });
       expect(parked.statusCode).toBe(201);
       const current = (await app.inject({ method: "GET", url: draftUrl })).json();
       expect(current.state).toBe("parked");
@@ -478,7 +478,7 @@ describe("取り置き",()=>{
 
   it("保留会計の呼び戻しで空の下書きを中止しても、受取会計の取り置きに影響しない", async () => {
     const { app, db, holdId, draft, startDraft, balance } = await preparePickup();
-    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, payload: { terminalId: "register-1" } });
+    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, headers: { "if-match": String(draft.version) }, payload: { terminalId: "register-1" } });
     expect(parked.statusCode).toBe(201);
     const empty = await startDraft();
     const resumed = await app.inject({
@@ -496,22 +496,22 @@ describe("取り置き",()=>{
   it("全明細を取り消した受取会計が呼び戻しで中止されても引当を維持し、再受取できる", async () => {
     const { app, db, holdId, publicReference, draft, startDraft, claim, balance } = await preparePickup();
     const terminalId = "register-1";
-    const park = async (draftId: string) => {
-      const response = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draftId}/park`, payload: { terminalId } });
+    const park = async ({ draftId, version }: Pick<SaleDraftDto, "draftId" | "version">) => {
+      const response = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draftId}/park`, headers: { "if-match": String(version) }, payload: { terminalId } });
       expect(response.statusCode).toBe(201);
       return response.json<{ parkReference: string }>().parkReference;
     };
     const resume = (parkReference: string) => app.inject({
       method: "POST", url: `/api/v1/registers/${terminalId}/parked-drafts/resume`, payload: { parkReference, terminalId, eventId: catalog.eventId },
     });
-    const pickupReference = await park(draft.draftId);
+    const pickupReference = await park(draft);
     const otherDraft = await startDraft();
     const added = await app.inject({
       method: "POST", url: `/api/v1/sale-drafts/${otherDraft.draftId}/lines`,
       headers: { "if-match": String(otherDraft.version) }, payload: { productCode: "00000001" },
     });
     expect(added.statusCode).toBe(201);
-    const otherReference = await park(otherDraft.draftId);
+    const otherReference = await park(added.json<SaleDraftDto>());
     const pickup = await resume(pickupReference);
     expect(pickup.statusCode).toBe(200);
     const { lines, version: pickupVersion } = pickup.json<SaleDraftDto>();

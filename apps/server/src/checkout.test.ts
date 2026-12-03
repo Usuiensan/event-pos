@@ -102,7 +102,7 @@ describe("durable checkout API", () => {
     let draft = await addLine(app, await startDraft(app), product.productCode, 2);
     const lineId = draft.lines[0].lineId;
     const url = `/api/v1/sale-drafts/${draft.draftId}`;
-    const parked = await app.inject({ method: "POST", url: `${url}/park`, payload: { terminalId: "register-1" } });
+    const parked = await app.inject({ method: "POST", url: `${url}/park`, headers: { "if-match": String(draft.version) }, payload: { terminalId: "register-1" } });
     expect(parked.statusCode).toBe(201);
     const resumed = await app.inject({ method: "POST", url: "/api/v1/registers/register-1/parked-drafts/resume", payload: { terminalId: "register-1", parkReference: parked.json().parkReference, eventId: catalog.eventId } });
     expect(resumed.statusCode).toBe(200);
@@ -135,7 +135,7 @@ describe("durable checkout API", () => {
     await installCatalog(app);
     // 先に作って保留した会計 A（110円）
     const draftA = await addLine(app, await startDraft(app), "00000001", 1);
-    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draftA.draftId}/park`, payload: { terminalId: "register-1" } });
+    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draftA.draftId}/park`, headers: { "if-match": String(draftA.version) }, payload: { terminalId: "register-1" } });
     expect(parked.statusCode).toBe(201);
     // 後に作って先に確定する会計 B（108円）
     let draftB = await addLine(app, await startDraft(app), "00000002", 1);
@@ -170,7 +170,7 @@ describe("durable checkout API", () => {
       await installCatalog(app);
       const draftA = await addLine(app, await startDraft(app), "00000001");
       const draftUrl = `/api/v1/sale-drafts/${draftA.draftId}`;
-      const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: "register-1" } });
+      const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(draftA.version) }, payload: { terminalId: "register-1" } });
       expect(parked.statusCode).toBe(201);
 
       vi.setSystemTime(startTime + 1_000);

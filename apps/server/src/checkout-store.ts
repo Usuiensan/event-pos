@@ -311,8 +311,12 @@ export function getRegisterSaleDraft(db: PosDatabase, registerId: string, eventI
   return row ? getSaleDraft(db, row.draft_id) : undefined;
 }
 
+export function assertDraftVersion(draftId: string, latestVersion: number, expectedVersion: number): void {
+  if (latestVersion !== expectedVersion) throw new CheckoutError(409, "DRAFT_VERSION_CONFLICT", "販売ドラフトが別端末で更新されています", { latestVersion, draftId });
+}
+
 function assertMutable(db: PosDatabase, row: Record<string, unknown>, expectedVersion: number): void {
-  if (Number(row.version) !== expectedVersion) throw new CheckoutError(409, "DRAFT_VERSION_CONFLICT", "販売ドラフトが別端末で更新されています", { latestVersion: Number(row.version), draftId: String(row.draft_id) });
+  assertDraftVersion(String(row.draft_id), Number(row.version), expectedVersion);
   if (row.state === "parked") throw new CheckoutError(409, "DRAFT_PARKED", "保留中の販売ドラフトは変更できません", { state: row.state });
   if (row.state !== "editing" && row.state !== "payment") throw new CheckoutError(409, "DRAFT_NOT_EDITABLE", "この販売ドラフトは変更できません", { state: row.state });
   const register = assertRegisterOpen(db, String(row.event_id), String(row.register_id));

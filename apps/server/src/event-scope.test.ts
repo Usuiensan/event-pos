@@ -36,8 +36,8 @@ async function startDraftWithLine(app: FastifyInstance, eventId: string): Promis
   return { draftId: draft.draftId, version: line.json().version };
 }
 
-async function parkDraft(app: FastifyInstance, draftId: string): Promise<string> {
-  const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draftId}/park`, payload: { terminalId: registerId } });
+async function parkDraft(app: FastifyInstance, { draftId, version }: { draftId: string; version: number }): Promise<string> {
+  const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draftId}/park`, headers: { "if-match": String(version) }, payload: { terminalId: registerId } });
   expect(parked.statusCode).toBe(201);
   return parked.json().parkReference as string;
 }
@@ -47,10 +47,10 @@ describe("別イベント間の下書き・保留・顧客表示の範囲（F-08
     const app = buildApp({ database: openDatabase() }); apps.push(app);
     await installAndOpen(app, EVENT_A);
     const draftA = await startDraftWithLine(app, EVENT_A);
-    const referenceA = await parkDraft(app, draftA.draftId);
+    const referenceA = await parkDraft(app, draftA);
     await installAndOpen(app, EVENT_B);
     const draftB = await startDraftWithLine(app, EVENT_B);
-    const referenceB = await parkDraft(app, draftB.draftId);
+    const referenceB = await parkDraft(app, draftB);
     // 採番はイベント別なので、同じレジ・同じ営業番号では保留番号が一致する
     expect(referenceA).toBe(referenceB);
 
