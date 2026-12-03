@@ -42,6 +42,9 @@ describe("ジャーナル参照", () => {
     const refund = await app.inject({ method: "POST", url: "/api/v1/refunds/manual", headers: { "idempotency-key": "journal-manual-refund-1" }, payload: { eventId: "event-j", cashSessionId: sessionId, terminalId: "register-1", description: "レシートなし返金", amountYen: 350, paymentKind: "cash" } });
     expect(refund.statusCode).toBe(201);
     const id = refund.json().transactionId as string;
+    const detail = await app.inject({ method: "GET", url: `/api/v1/transactions/${id}/journal` });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().discounts).toEqual([]);
     expect(db.prepare("SELECT business_day_id FROM transactions WHERE transaction_id=?").get(id)).toEqual({ business_day_id: "event-j:2026-11-25:1" });
     // 修正前に日付のみの business_day_id で保存された例外返金も一覧に出ること
     db.prepare("INSERT INTO transactions(transaction_id,session_id,idempotency_key,event_id,business_day_id,public_reference,public_reference_display,register_id,staff_id,type,total_yen,subtotal_yen,discount_total_yen,tax_total_yen,payment_kind,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run("t-legacy-refund", sessionId, "key-legacy", "event-j", "2026-11-25", "R-10000020", "返金 1000-0020", "register-1", "staff-1", "return", -200, -200, 0, 0, "cash", "2026-11-25T09:05:00.000Z");
@@ -93,6 +96,7 @@ describe("ジャーナル参照", () => {
     const detail = await app.inject({ method: "GET", url: `/api/v1/transactions/${transactionId}/journal` });
     expect(detail.statusCode).toBe(200);
     expect(detail.json().header).toMatchObject({ registerId: "register-2", originalTransactionId });
+    expect(detail.json().discounts).toEqual([]);
 
     const journalUrl = "/api/v1/events/event-j/journal?date=2026-11-29";
     const refundList = await app.inject({ method: "GET", url: `${journalUrl}&registerId=register-2&type=return` });
@@ -140,6 +144,50 @@ describe("ジャーナル参照", () => {
     const returnDay = await app.inject({ method: "GET", url: "/api/v1/events/event-j/journal?date=2026-11-30" });
     expect(returnDay.statusCode).toBe(200);
     expect(returnDay.json().transactions.map((row: { type: string; totalYen: number }) => ({ type: row.type, totalYen: row.totalYen }))).toEqual([{ type: "return", totalYen: -110 }]);
+  });
+
+  it.each([
+    { discountAmounts: [10], totalYen: 100 },
+    { discountAmounts: [10, 15], totalYen: 195 },
+  ])("全部返品の値引き取消を1行で返す（F-151、元売上の値引き $discountAmounts 円）", async ({ discountAmounts, totalYen }) => {
+    const app = buildApp({ database: openDatabase() }); apps.push(app);
+    const eventId = "event-j"; const businessDate = "2026-11-29"; const registerId = "register-1";
+    const products = discountAmounts.map((_, index) => ({
+      productCode: `0000000${index + 1}`, name: `試験商品${index + 1}`, priceInclTax: 110,
+      taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 10 },
+    }));
+    const catalog = { eventId, products, quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog })).statusCode).toBe(200);
+    const cashSessionId = await openRegisterForTest(app, eventId, businessDate, registerId);
+    const started = await app.inject({ method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`, payload: { eventId, staffId: "001", terminalId: registerId, businessDate } });
+    expect(started.statusCode).toBe(201);
+    let draft = started.json();
+    const draftUrl = `/api/v1/sale-drafts/${draft.draftId}`;
+    for (const [index, value] of discountAmounts.entries()) {
+      const added = await app.inject({ method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: products[index]!.productCode } });
+      expect(added.statusCode).toBe(201);
+      draft = added.json();
+      const discounted = await app.inject({ method: "PATCH", url: `${draftUrl}/lines/${draft.lines[index].lineId}`, headers: { "if-match": String(draft.version) }, payload: { manualDiscount: { kind: "amount", value } } });
+      expect(discounted.statusCode).toBe(200);
+      draft = discounted.json();
+    }
+    const paid = await app.inject({ method: "POST", url: `${draftUrl}/payments`, headers: { "if-match": String(draft.version) }, payload: { kind: "cash", amountYen: totalYen, tenderedYen: totalYen } });
+    expect(paid.statusCode).toBe(201);
+    const sale = await app.inject({ method: "POST", url: `${draftUrl}/finalize`, headers: { "idempotency-key": "journal-discounted-sale" }, payload: { version: paid.json().version } });
+    expect(sale.statusCode).toBe(201);
+    const originalJournal = await app.inject({ method: "GET", url: `/api/v1/transactions/${sale.json().transactionId}/journal` });
+    expect(originalJournal.statusCode).toBe(200);
+    expect(originalJournal.json().discounts).toMatchObject(discountAmounts.map((amountYen) => ({ amountYen })));
+
+    const returned = await app.inject({ method: "POST", url: `/api/v1/transactions/${sale.json().transactionId}/full-return`, headers: { "idempotency-key": "journal-discounted-return" }, payload: { cashSessionId, terminalId: registerId, reason: "商品不良" } });
+    expect(returned.statusCode).toBe(201);
+    expect(returned.json().totalYen).toBe(-totalYen);
+    const detail = await app.inject({ method: "GET", url: `/api/v1/transactions/${returned.json().transactionId}/journal` });
+    expect(detail.statusCode).toBe(200);
+    const journal = detail.json();
+    expect(journal.lines).toMatchObject(discountAmounts.map((amountYen) => ({ grossYen: -110, discountYen: -amountYen, netYen: -110 + amountYen })));
+    expect(journal.payments).toMatchObject([{ amountYen: -totalYen }]);
+    expect(journal.discounts).toEqual([{ label: "元売上の値引き取消", amountYen: -discountAmounts.reduce((sum, amount) => sum + amount, 0) }]);
   });
 
   it("詳細は明細、値引、支払、税、印刷job、領収書状態を返す", async () => {
