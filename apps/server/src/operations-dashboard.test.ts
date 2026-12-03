@@ -201,4 +201,75 @@ describe("責任者運用ダッシュボード", () => {
     expect(after.checks).toHaveLength(before.checks.length + 1);
     expect(after.checks).toEqual(expect.arrayContaining([...before.checks, expect.objectContaining({ sessionId: secondId, kind: "opening" })]));
   });
+
+  it("仮商品で作成した取り置きは正式登録後も不足にせず、引当ありの取り置きだけを不足にする（F-143）", async () => {
+    const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
+    const eventId = "dashboard-provisional-event";
+    const businessDate = "2026-08-03";
+    const registerId = "register-1";
+    const productCode = "4901234567894";
+    const baseProduct = { productCode: "00000001", name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } };
+    const catalog = { eventId, products: [baseProduct], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "管理者", role: "admin" }, { responsibleNumber: "002", displayName: "担当者", role: "operator" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog })).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, registerId);
+    const started = await app.inject({ method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`, payload: { eventId, businessDate, staffId: "001", terminalId: registerId } });
+    expect(started.statusCode).toBe(201);
+    const draft = started.json();
+    const unregistered = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/unregistered-lines`, headers: { "if-match": String(draft.version) }, payload: { productCode, priceInclTax: 500, taxRate: 10 } });
+    expect(unregistered.statusCode).toBe(201);
+    const headers = { "x-pos-role": "manager", "x-pos-actor-id": "001" };
+    const dashboard = async () => (await app.inject({ method: "GET", url: `/api/v1/operations/dashboard?eventId=${eventId}&businessDate=${businessDate}`, headers })).json();
+    const createHold = async (allowShortage = false) => {
+      const response = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId, registerId, terminalId: registerId, allowShortage, lines: [{ productCode, quantity: 1 }] } });
+      expect(response.statusCode).toBe(201);
+      return response.json();
+    };
+    const provisional = await createHold();
+    expect((await dashboard()).holds.confirmationRequired).toEqual([]);
+    const registered = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: { ...catalog, products: [{ ...baseProduct, productCode, inventory: { openingQuantity: 0 } }] } });
+    expect(registered.statusCode).toBe(200);
+    const normal = await createHold(true);
+    const reservesOf = (holdId: string) => (db.prepare("SELECT reserves_inventory FROM hold_lines WHERE hold_id=?").get(holdId) as { reserves_inventory: number }).reserves_inventory;
+    expect(reservesOf(provisional.holdId)).toBe(0);
+    expect(reservesOf(normal.holdId)).toBe(1);
+    const inventory = (await app.inject({ method: "GET", url: `/api/v1/events/${eventId}/inventory` })).json().products[0];
+    expect(inventory.reserved).toBe(1);
+    expect(inventory.available).toBe(-1);
+    const after = await dashboard();
+    const blockerOf = (holdId: string) => after.holds.closingBlockers.find((entry: { holdId: string }) => entry.holdId === holdId);
+    expect(blockerOf(provisional.holdId)).toBeDefined();
+    expect(blockerOf(provisional.holdId).shortage).toBe(0);
+    expect(blockerOf(normal.holdId).shortage).toBe(1);
+    expect(after.holds.confirmationRequired.map((entry: { holdId: string }) => entry.holdId)).toEqual([normal.holdId]);
+  });
+
+  it("仮商品の取り置きでも印刷異常があれば要確認一覧に出す（F-143）", async () => {
+    const printerHost: PrinterHost = {
+      async accept(job) {
+        if (job.documentType === "hold_ticket") throw new PrinterHostFailure({ code: "PAPER_OUT", message: "用紙切れ", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true });
+        return { jobId: job.jobId, bytesSha256: job.bytesSha256!, payloadLength: job.expectedBytesLength!, acceptedBytes: job.expectedBytesLength!, completionEvidence: "transport_accepted", duplicate: false };
+      },
+    };
+    const app = buildApp({ database: openDatabase(), printerHost }); apps.push(app);
+    const eventId = "dashboard-provisional-print";
+    const businessDate = "2026-08-03";
+    const registerId = "register-1";
+    const productCode = "4901234567894";
+    const catalog = { eventId, products: [{ productCode: "00000001", name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "管理者", role: "admin" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog })).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, registerId);
+    const started = await app.inject({ method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`, payload: { eventId, businessDate, staffId: "001", terminalId: registerId } });
+    expect(started.statusCode).toBe(201);
+    const draft = started.json();
+    const unregistered = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/unregistered-lines`, headers: { "if-match": String(draft.version) }, payload: { productCode, priceInclTax: 500, taxRate: 10 } });
+    expect(unregistered.statusCode).toBe(201);
+    const hold = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId, registerId, terminalId: registerId, lines: [{ productCode, quantity: 1 }] } });
+    expect(hold.statusCode).toBe(201);
+    const dashboard = await app.inject({ method: "GET", url: `/api/v1/operations/dashboard?eventId=${eventId}&businessDate=${businessDate}`, headers: { "x-pos-role": "manager", "x-pos-actor-id": "001" } });
+    expect(dashboard.statusCode).toBe(200);
+    const entry = dashboard.json().holds.confirmationRequired.find((item: { holdId: string }) => item.holdId === hold.json().holdId);
+    expect(entry).toBeDefined();
+    expect(entry.printAttention).toBe(1);
+    expect(entry.shortage).toBe(0);
+  });
 });
