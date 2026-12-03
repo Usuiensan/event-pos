@@ -163,6 +163,122 @@ it("業務メニューの運用ダッシュボードも権限で無効表示が�
   }
 });
 
+function findReprintButton(screen: ReactNode) {
+  return allElements(screen).find((element) =>
+    element.type === "button" && allElements(element.props.children as ReactNode).some((child) =>
+      child.type === "strong" && child.props.children === "再印刷"));
+}
+
+function buttonReason(button: { props: Record<string, unknown> }) {
+  return allElements(button.props.children as ReactNode).find((item) => item.type === "span")?.props.children;
+}
+
+async function reprintScenario(staffMember: Record<string, unknown>) {
+  const app = buildApp({ database: openDatabase(), requireAuth: true });
+  const eventId = "reprint-permission";
+  const registerId = "register-1";
+  const businessDate = "2026-12-03";
+  const product = { productCode: "00000001", name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } };
+  const catalog = { eventId, products: [product], quickEntries: [], staffMembers: [staffMember] };
+  vi.stubGlobal("document", { getElementById: () => ({}) });
+  vi.stubGlobal("window", { location: { search: "?register=1&role=staff", port: "" }, setInterval: vi.fn() });
+  vi.stubGlobal("localStorage", { getItem: () => null });
+  const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog });
+  expect(saved.statusCode, saved.body).toBe(200);
+  const responsibleNumber = String(staffMember.responsibleNumber);
+  const headers = await signInForTest(app, { eventId, responsibleNumber, terminalId: registerId });
+  const actor = (await app.inject({ url: "/api/v1/auth/session", headers })).json().actor as AuthActor;
+  const api = async (method: "GET" | "POST", url: string, expected: number, payload?: object, extraHeaders?: Record<string, string>) => {
+    const response = payload === undefined
+      ? await app.inject({ method, url, headers: { ...headers, ...extraHeaders } })
+      : await app.inject({ method, url, payload, headers: { ...headers, ...extraHeaders } });
+    expect(response.statusCode, response.body).toBe(expected);
+    return response.json();
+  };
+  const business = await api("POST", "/api/v1/business-sessions", 201, { eventId, businessDate, terminalId: registerId });
+  const base = `/api/v1/business-sessions/${business.businessSessionId}`;
+  const { sessionId } = await api("POST", `${base}/registers/${registerId}/prepare`, 201, { terminalId: registerId });
+  await api("POST", `/api/v1/cash-sessions/${sessionId}/checks/opening`, 201, { counted: [], terminalId: registerId });
+  const { cashSession } = await api("GET", `${base}/register-state?registerId=${registerId}`, 200);
+  const draft = await api("POST", `/api/v1/registers/${registerId}/sale-drafts`, 201, { eventId, businessDate, staffId: responsibleNumber, terminalId: registerId });
+  const draftUrl = `/api/v1/sale-drafts/${draft.draftId}`;
+  const added = await api("POST", `${draftUrl}/lines`, 201, { productCode: product.productCode }, { "if-match": String(draft.version) });
+  const paid = await api("POST", `${draftUrl}/payments`, 201, { kind: "credit" }, { "if-match": String(added.version) });
+  const finalized = await api("POST", `${draftUrl}/finalize`, 201, { version: paid.version }, { "idempotency-key": "reprint-permission-sale" });
+  const completed = await api("GET", draftUrl, 200);
+  const canceled = await api("POST", `/api/v1/print-jobs/${finalized.printJobId}/cancel`, 200);
+  const transaction = await api("GET", `/api/v1/transactions/${finalized.transactionId}`, 200);
+  await import("./main.js");
+  const strictMode = hooks.root as { props: { children: { type: () => ReactNode } } };
+  const appNode = strictMode.props.children.type() as { type: (props: unknown) => ReactNode; props: unknown };
+  const seeds = new Map<number, unknown>([
+    [0, catalog], [1, "ready"], [4, completed], [9, responsibleNumber], [11, actor],
+    [12, business], [13, cashSession], [22, "products"], [23, "business"],
+    [70, { ...transaction, job: canceled }],
+  ]);
+  return { app, api, actor, appNode, seeds, transaction, canceled };
+}
+
+it("再印刷ボタンは認証済みの実効役割で判定し、カタログの個別権限に左右されない（F-145）", async () => {
+  const scenarios: Array<{ member: Record<string, unknown>; role: string }> = [
+    { member: { responsibleNumber: "001", displayName: "管理者", role: "admin" }, role: "admin" },
+    { member: { responsibleNumber: "002", displayName: "責任者", role: "manager" }, role: "manager" },
+    { member: { responsibleNumber: "003", displayName: "権限のみ", permissions: ["reprint"] }, role: "manager" },
+  ];
+  for (const { member, role } of scenarios) {
+    const scenario = await reprintScenario(member);
+    try {
+      expect(scenario.actor.role).toBe(role);
+      const screen = renderApp(scenario.appNode, scenario.seeds);
+      const reprint = findReprintButton(screen);
+      expect(reprint).toBeDefined();
+      expect(reprint!.props.disabled).toBe(false);
+      expect(buttonReason(reprint!)).toBe("確定済みの取引を再印刷");
+      const queued = await scenario.api("POST", `/api/v1/transactions/${scenario.transaction.transactionId}/reprints`, 201,
+        { sourcePrintJobId: scenario.canceled.jobId, reason: "印刷前に取消済み", physicalOutcome: "not_printed", riskAccepted: false });
+      expect(queued.kind).toBe("reprint");
+      expect(queued.state).toBe("pending");
+    } finally {
+      vi.unstubAllGlobals();
+      await scenario.app.close();
+    }
+  }
+});
+
+it("明示operatorにreprint権限があっても再印刷ボタンは無効で、サーバーも拒否する（F-145）", async () => {
+  const scenario = await reprintScenario({ responsibleNumber: "004", displayName: "一般担当者", role: "operator", permissions: ["reprint"] });
+  try {
+    expect(scenario.actor.role).toBe("operator");
+    const screen = renderApp(scenario.appNode, scenario.seeds);
+    const reprint = findReprintButton(screen);
+    expect(reprint).toBeDefined();
+    expect(reprint!.props.disabled).toBe(true);
+    expect(buttonReason(reprint!)).toBe("権限が必要です");
+    await scenario.api("POST", `/api/v1/transactions/${scenario.transaction.transactionId}/reprints`, 403,
+      { sourcePrintJobId: scenario.canceled.jobId, reason: "印刷前に取消済み", physicalOutcome: "not_printed", riskAccepted: false });
+  } finally {
+    vi.unstubAllGlobals();
+    await scenario.app.close();
+  }
+});
+
+it("印刷処理中は責任者でも再印刷ボタンが無効になる（F-145）", async () => {
+  const scenario = await reprintScenario({ responsibleNumber: "001", displayName: "管理者", role: "admin" });
+  try {
+    const seeds = new Map(scenario.seeds);
+    const completedTransaction = seeds.get(70) as { job: Record<string, unknown> };
+    seeds.set(70, { ...completedTransaction, job: { ...completedTransaction.job, state: "sending" } });
+    const screen = renderApp(scenario.appNode, seeds);
+    const reprint = findReprintButton(screen);
+    expect(reprint).toBeDefined();
+    expect(reprint!.props.disabled).toBe(true);
+    expect(buttonReason(reprint!)).toBe("印刷を処理中です");
+  } finally {
+    vi.unstubAllGlobals();
+    await scenario.app.close();
+  }
+});
+
 it("営業終了の409拒否理由は同じ営業・レジの定期取得に成功しても表示される（F-139）", async () => {
   const { app, actor, catalog, businessSession, cashSession, appNode } = await setup("002");
   const settled = { ...cashSession, state: "closed" };
