@@ -255,9 +255,11 @@ export function saveCashCheck(db: PosDatabase, check: CashCheck, requestKey?: st
     const existing = db.prepare("SELECT * FROM cash_checks WHERE request_key=?").get(requestKey) as Record<string, unknown> | undefined;
     if (existing) {
       if (existing.session_id !== check.sessionId || existing.kind !== check.kind || existing.counted_json !== JSON.stringify(check.counted) || Number(existing.carryover_yen) !== (check.carryoverYen ?? 0)) throw new Error("idempotency key payload mismatch");
-      const transactionId = `cash-check:${check.sessionId}:${check.kind}:${String(existing.created_at)}`;
-      const print = db.prepare("SELECT job_id FROM print_jobs WHERE transaction_id=? ORDER BY created_at LIMIT 1").get(transactionId) as { job_id: string } | undefined;
-      const artifact = db.prepare("SELECT artifact_id FROM backup_artifacts WHERE source_cash_check_id=? ORDER BY requested_at LIMIT 1").get(Number(existing.id)) as { artifact_id: string } | undefined;
+      const checkId = Number(existing.id);
+      const findPrintJob = db.prepare("SELECT job_id FROM print_jobs WHERE transaction_id=? ORDER BY created_at LIMIT 1");
+      const print = (findPrintJob.get(cashCheckReceiptTransactionId(check, checkId))
+        ?? findPrintJob.get(`cash-check:${check.sessionId}:${check.kind}:${String(existing.created_at)}`)) as { job_id: string } | undefined;
+      const artifact = db.prepare("SELECT artifact_id FROM backup_artifacts WHERE source_cash_check_id=? ORDER BY requested_at LIMIT 1").get(checkId) as { artifact_id: string } | undefined;
       const restored: CashCheck = { sessionId: String(existing.session_id), kind: String(existing.kind) as CashCheck["kind"], counted: JSON.parse(String(existing.counted_json)) as CashCheck["counted"], theoreticalYen: Number(existing.theoretical_yen), carryoverYen: Number(existing.carryover_yen), countedYen: Number(existing.counted_yen), differenceYen: Number(existing.difference_yen), ...(existing.actor_id ? { actorId: String(existing.actor_id) } : {}), ...(existing.terminal_id ? { terminalId: String(existing.terminal_id) } : {}), createdAt: String(existing.created_at) };
       const backupArtifact = artifact ? getBackupArtifact(db, artifact.artifact_id) : undefined;
       return { ...restored, printJobId: print?.job_id ?? "", ...(backupArtifact ? { backupArtifact } : {}) };
@@ -280,11 +282,12 @@ export function saveCashCheck(db: PosDatabase, check: CashCheck, requestKey?: st
   db.exec("BEGIN;");
   try {
     const savedCheck = db.prepare("INSERT INTO cash_checks (session_id, kind, counted_json, theoretical_yen, carryover_yen, counted_yen, difference_yen, actor_id, terminal_id, created_at, request_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(check.sessionId, check.kind, JSON.stringify(check.counted), check.theoreticalYen, check.carryoverYen ?? 0, check.countedYen, check.differenceYen, check.actorId ?? null, check.terminalId ?? null, check.createdAt, requestKey ?? null);
+    const checkId = Number(savedCheck.lastInsertRowid);
     if (check.kind === "opening") db.prepare("UPDATE cash_sessions SET opening_yen = ?, state = 'open' WHERE session_id = ?").run(check.countedYen, check.sessionId);
     if (check.kind === "closing") db.prepare("UPDATE cash_sessions SET closing_yen = ?, state = 'closed' WHERE session_id = ?").run(check.countedYen, check.sessionId);
     db.prepare("INSERT INTO audit_log (event_id, action, entity_type, entity_id, detail_json, created_at) VALUES (?, ?, 'cash_check', ?, ?, ?)").run(session.event_id, check.kind, check.sessionId, JSON.stringify(check), check.createdAt);
-    const printJobId = enqueueCashCheckReceipt(db, session, check);
-    const backupArtifact = check.kind === "interim" || check.kind === "closing" ? reserveAutomaticBackupArtifact(db, { eventId: session.event_id, businessDate: session.business_date, cashboxId: session.cashbox_id, cashSessionId: check.sessionId, cashCheckId: Number(savedCheck.lastInsertRowid), triggerKind: check.kind, ...(check.actorId ? { requestedBy: check.actorId } : {}), requestedAt: check.createdAt }) : undefined;
+    const printJobId = enqueueCashCheckReceipt(db, session, check, checkId);
+    const backupArtifact = check.kind === "interim" || check.kind === "closing" ? reserveAutomaticBackupArtifact(db, { eventId: session.event_id, businessDate: session.business_date, cashboxId: session.cashbox_id, cashSessionId: check.sessionId, cashCheckId: checkId, triggerKind: check.kind, ...(check.actorId ? { requestedBy: check.actorId } : {}), requestedAt: check.createdAt }) : undefined;
     if (backupArtifact) db.prepare("INSERT INTO audit_log (event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'backup_artifact_requested','backup_artifact',?,?,?)").run(session.event_id, backupArtifact.artifactId, JSON.stringify({ artifactId: backupArtifact.artifactId, triggerKind: backupArtifact.triggerKind, requestedBy: backupArtifact.requestedBy ?? null, sourceCashCheckId: backupArtifact.sourceCashCheckId, result: "pending" }), check.createdAt);
     db.exec("COMMIT;");
     return { ...check, printJobId, ...(backupArtifact ? { backupArtifact } : {}) };
@@ -293,7 +296,11 @@ export function saveCashCheck(db: PosDatabase, check: CashCheck, requestKey?: st
 
 function yen(value: number): string { return `¥${value.toLocaleString("ja-JP")}`; }
 
-function enqueueCashCheckReceipt(db: PosDatabase, session: { event_id: string; business_date: string; cashbox_id: string }, check: CashCheck): string {
+function cashCheckReceiptTransactionId(check: CashCheck, checkId: number): string {
+  return `cash-check:${check.sessionId}:${check.kind}:id:${checkId}`;
+}
+
+function enqueueCashCheckReceipt(db: PosDatabase, session: { event_id: string; business_date: string; cashbox_id: string }, check: CashCheck, checkId: number): string {
   const labels = { opening: "開局", interim: "中間計", closing: "精算" } as const;
   const lines = check.counted.map((item) => ({ kind: "row" as const, left: `${item.denomination.toLocaleString("ja-JP")}円 × ${item.quantity}`, right: yen(item.denomination * item.quantity) }));
   const summary = check.kind === "opening" ? undefined : getCashSettlementSummary(db, check.sessionId);
@@ -317,7 +324,7 @@ function enqueueCashCheckReceipt(db: PosDatabase, session: { event_id: string; b
   );
   const canonicalIr = canonicalizeReceiptDocument(document); const bytes = receiptDocumentToEscPos(document, [], receiptRenderOptions()); const jobId = randomUUID(); const operationId = randomUUID();
   db.prepare("INSERT INTO print_jobs (job_id,operation_id,transaction_id,printer_id,document_type,kind,payload_json,created_at,state,updated_at,source,renderer_version,bytes_sha256,finishing_policy_id,finishing_policy_version,canonical_ir,ir_sha256,escpos_bytes,expected_bytes_length,delivery_certainty) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'not_sent')")
-    .run(jobId, operationId, `cash-check:${check.sessionId}:${check.kind}:${check.createdAt}`, "receipt-1", "cash-check", check.kind, JSON.stringify({ escposBase64: Buffer.from(bytes).toString("base64"), cashCheck: check, settlementSummary: summary, eventId: session.event_id }), check.createdAt, "pending", check.createdAt, "event-pos", "event-pos-cash-check-v3", bytesSha256(bytes), DEFAULT_FINISHING_POLICY.id, DEFAULT_FINISHING_POLICY.version, canonicalIr, bytesSha256(new TextEncoder().encode(canonicalIr)), Buffer.from(bytes), bytes.length);
+    .run(jobId, operationId, cashCheckReceiptTransactionId(check, checkId), "receipt-1", "cash-check", check.kind, JSON.stringify({ escposBase64: Buffer.from(bytes).toString("base64"), cashCheck: check, settlementSummary: summary, eventId: session.event_id }), check.createdAt, "pending", check.createdAt, "event-pos", "event-pos-cash-check-v3", bytesSha256(bytes), DEFAULT_FINISHING_POLICY.id, DEFAULT_FINISHING_POLICY.version, canonicalIr, bytesSha256(new TextEncoder().encode(canonicalIr)), Buffer.from(bytes), bytes.length);
   const sequence = Number((db.prepare("SELECT COALESCE(MAX(sequence),0)+1 AS next FROM printer_operations").get() as { next: number }).next);
   db.prepare("INSERT INTO printer_operations (operation_id,sequence,kind,printer_id,payload_ref,state,available_at,attempt_count,max_attempts,created_at,updated_at) VALUES (?,?,'print','receipt-1',?,'pending',?,0,4,?,?)").run(operationId, sequence, jobId, check.createdAt, check.createdAt, check.createdAt);
   return jobId;

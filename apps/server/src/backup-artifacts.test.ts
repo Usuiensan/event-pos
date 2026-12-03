@@ -59,6 +59,7 @@ describe("Goal 8 backup artifacts", () => {
 
     const workbook = new ExcelJS.Workbook(); await workbook.xlsx.readFile(interim.workbookPath!);
     expect(workbook.worksheets.map((sheet) => sheet.name)).toEqual(["概要", "担当者別", "時間帯別", "商品別", "部門別", "売上", "売上明細", "支払", "税", "在庫移動", "現金台帳", "点検締め", "印刷Operation", "監査"]);
+    expect(workbook.getWorksheet("印刷Operation")?.getColumn(2).values).toContain(interimResponse.json().printJobId);
     expect(workbook.getWorksheet("売上")?.getRow(2).getCell(9).value).toBe(220);
     expect(workbook.getWorksheet("担当者別")?.getRow(2).getCell(3).value).toBe(220);
     expect(workbook.getWorksheet("商品別")?.getRow(2).getCell(3).value).toBe(2);
@@ -112,6 +113,8 @@ describe("Goal 8 backup artifacts", () => {
     expect(first.statusCode).toBe(202); expect(replay.statusCode).toBe(202); expect(replay.json().artifactId).toBe(first.json().artifactId);
     const regenerated = await waitForArtifact(db, first.json().artifactId, "completed");
     expect(regenerated).toMatchObject({ triggerKind: "manual_regeneration", retryOfArtifactId: failed.artifactId, state: "completed" });
+    const workbook = new ExcelJS.Workbook(); await workbook.xlsx.readFile(regenerated.workbookPath!);
+    expect(workbook.getWorksheet("印刷Operation")?.getColumn(2).values).toContain(closingResponse.json().printJobId);
     expect(db.prepare("SELECT COUNT(*) AS count FROM backup_artifacts WHERE retry_of_artifact_id=?").get(failed.artifactId)).toEqual({ count: 1 });
     expect(db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action='backup_artifact_completed' AND entity_id=?").get(regenerated.artifactId)).toEqual({ count: 1 });
     expect(db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action='backup_artifact_regeneration_requested' AND entity_id=?").get(regenerated.artifactId)).toEqual({ count: 1 });

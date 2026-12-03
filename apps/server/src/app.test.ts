@@ -33,12 +33,89 @@ describe("server foundation", () => {
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { ...scope, sessionId: "duplicate" } })).json()).toMatchObject({ sessionId: "ui-cash-1" });
     const openingRequest = { method: "POST" as const, url: "/api/v1/cash-sessions/ui-cash-1/checks/opening", headers: { "idempotency-key": "opening-ui-1" }, payload: { counted: [{ denomination: 1000, quantity: 2 }], actorId: "001", terminalId: "register-1" } };
     const firstOpening = await app.inject(openingRequest); const replayedOpening = await app.inject(openingRequest);
+    expect(firstOpening.statusCode).toBe(201);
+    expect(firstOpening.json().printJobId).toBeTruthy();
+    expect(replayedOpening.statusCode).toBe(201);
     expect(replayedOpening.json()).toMatchObject({ printJobId: firstOpening.json().printJobId, countedYen: 2000 });
     expect(database.prepare("SELECT COUNT(*) AS count FROM cash_checks").get()).toEqual({ count: 1 });
+    expect(database.prepare("SELECT COUNT(*) AS count FROM print_jobs WHERE kind='opening'").get()).toEqual({ count: 1 });
     const movement = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/ui-cash-1/movements", payload: { type: "pay_in", amountYen: 500, reason: "追加準備金", idempotencyKey: "ui-pay-in", actorId: "001", terminalId: "register-1" } });
     expect(movement.json()).toMatchObject({ sessionId: "ui-cash-1", openingYen: 2000, theoreticalYen: 2500, checks: [{ kind: "opening", countedYen: 2000 }], movements: [{ type: "pay_in", amountYen: 500 }] });
     const current = await app.inject({ method: "GET", url: "/api/v1/cash-sessions/current?eventId=event-ui&businessDate=2026-08-03&cashboxId=register-1" });
     expect(current.json().session).toMatchObject({ state: "open", theoreticalYen: 2500 });
+  });
+
+  it("同じミリ秒の中間点検を再送しても各点検の帳票と成果物を返す（F-147）", async () => {
+    const database = openDatabase(); const app = buildApp({ database }); apps.push(app);
+    const sessionId = "interim-retry";
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId, eventId: "event-ui", businessDate: "2026-08-03" } })).statusCode).toBe(201);
+    expect((await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/opening`, payload: { counted: [{ denomination: 1000, quantity: 1 }] } })).statusCode).toBe(201);
+    const submit = (key: string, quantity: number) => app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/interim`, headers: { "idempotency-key": key }, payload: { counted: [{ denomination: 100, quantity }] } });
+    const checkAt = "2026-08-03T01:00:00.000Z";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(checkAt));
+      const originals = [];
+      for (const quantity of [1, 2]) {
+        const response = await submit(`interim-${quantity}`, quantity);
+        expect(response.statusCode).toBe(201);
+        originals.push(response.json());
+      }
+      expect(originals.map((check) => check.createdAt)).toEqual([checkAt, checkAt]);
+      expect(originals[0].printJobId).not.toBe(originals[1].printJobId);
+      expect(originals[0].backupArtifact.artifactId).not.toBe(originals[1].backupArtifact.artifactId);
+
+      for (const [index, original] of originals.entries()) {
+        const quantity = index + 1;
+        const countedYen = quantity * 100;
+        const response = await submit(`interim-${quantity}`, quantity);
+        expect(response.statusCode).toBe(201);
+        const replayed = response.json();
+        expect(replayed).toMatchObject({ countedYen, printJobId: original.printJobId, backupArtifact: { artifactId: original.backupArtifact.artifactId } });
+        expect(database.prepare("SELECT canonical_ir, json_extract(payload_json, '$.cashCheck.countedYen') AS counted_yen FROM print_jobs WHERE job_id=?").get(replayed.printJobId)).toMatchObject({
+          canonical_ir: expect.stringContaining(`!row {"left":"実在高","right":"¥${countedYen}"}`), counted_yen: countedYen,
+        });
+      }
+
+      const mismatch = await submit("interim-2", 3);
+      expect(mismatch.statusCode).toBe(400);
+      expect(mismatch.json()).toMatchObject({ error: { code: "INVALID_CASH_CHECK", message: "idempotency key payload mismatch" } });
+      expect(database.prepare("SELECT COUNT(*) AS count FROM cash_checks WHERE kind='interim'").get()).toEqual({ count: 2 });
+      expect(database.prepare("SELECT COUNT(*) AS count FROM print_jobs WHERE document_type='cash-check' AND kind='interim'").get()).toEqual({ count: 2 });
+      expect(database.prepare("SELECT COUNT(*) AS count FROM backup_artifacts WHERE trigger_kind='interim'").get()).toEqual({ count: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("精算の再送で旧形式の帳票を返し、帳票が見つからなければジョブIDは空になる（F-147）", async () => {
+    const database = openDatabase(); const app = buildApp({ database }); apps.push(app);
+    const sessionId = "legacy-check-retry";
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId, eventId: "event-ui", businessDate: "2026-08-03" } })).statusCode).toBe(201);
+    const counted = [{ denomination: 1000, quantity: 1 }];
+    expect((await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/opening`, payload: { counted } })).statusCode).toBe(201);
+    const request = { method: "POST" as const, url: `/api/v1/cash-sessions/${sessionId}/checks/closing`, headers: { "idempotency-key": "closing-legacy" }, payload: { counted, carryoverYen: 1000 } };
+    const response = await app.inject(request);
+    expect(response.statusCode).toBe(201);
+    const saved = response.json();
+    expect(saved.printJobId).toBeTruthy();
+    const expected = { countedYen: 1000, carryoverYen: 1000, printJobId: saved.printJobId, backupArtifact: { artifactId: saved.backupArtifact.artifactId } };
+    const replayed = await app.inject(request);
+    expect(replayed.statusCode).toBe(201);
+    expect(replayed.json()).toMatchObject(expected);
+
+    // このテストのDBに旧形式の帳票と、対応する帳票がない状態を作る。
+    const setTransactionId = database.prepare("UPDATE print_jobs SET transaction_id=? WHERE job_id=?");
+    setTransactionId.run(`cash-check:${sessionId}:closing:${saved.createdAt}`, saved.printJobId);
+    const legacy = await app.inject(request);
+    expect(legacy.statusCode).toBe(201);
+    expect(legacy.json()).toMatchObject(expected);
+    setTransactionId.run("unrelated-check", saved.printJobId);
+    const missing = await app.inject(request);
+    expect(missing.statusCode).toBe(201);
+    expect(missing.json()).toMatchObject({ ...expected, printJobId: "" });
+    expect(database.prepare("SELECT COUNT(*) AS count FROM cash_checks WHERE kind='closing'").get()).toEqual({ count: 1 });
+    expect(database.prepare("SELECT COUNT(*) AS count FROM print_jobs WHERE kind='closing'").get()).toEqual({ count: 1 });
   });
 
   it("システムエラーレポートをError IDごとのtxtへ保存する", async () => {
