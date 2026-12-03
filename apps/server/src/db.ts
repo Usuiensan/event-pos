@@ -7,6 +7,7 @@ import { ensureDefaultReceiptTemplate } from "./receipt-store.js";
 import { canonicalizeReceiptDocument, type ReceiptDocument } from "@event-pos/receipt-ir";
 import { DEFAULT_FINISHING_POLICY, bytesSha256, receiptDocumentToEscPos } from "@event-pos/escpos";
 import { receiptRenderOptions } from "./receipt-render-config.js";
+import { formatJstDateTime } from "./time-format.js";
 import { randomUUID } from "node:crypto";
 import { applyBackupArtifactSchema, getBackupArtifact, reserveAutomaticBackupArtifact, type BackupArtifactRecord } from "./backup-artifact-schema.js";
 import { applyBusinessSchema } from "./business-schema.js";
@@ -328,6 +329,107 @@ function enqueueCashCheckReceipt(db: PosDatabase, session: { event_id: string; b
   const sequence = Number((db.prepare("SELECT COALESCE(MAX(sequence),0)+1 AS next FROM printer_operations").get() as { next: number }).next);
   db.prepare("INSERT INTO printer_operations (operation_id,sequence,kind,printer_id,payload_ref,state,available_at,attempt_count,max_attempts,created_at,updated_at) VALUES (?,?,'print','receipt-1',?,'pending',?,0,4,?,?)").run(operationId, sequence, jobId, check.createdAt, check.createdAt, check.createdAt);
   return jobId;
+}
+
+export type SalesFlashReport = {
+  sessionId: string; eventId: string; businessDate: string; cashboxId: string;
+  sessionOpenedAt: string; generatedAt: string;
+  sales: { count: number; totalYen: number; itemCount: number };
+  returns: { count: number; totalYen: number; itemCount: number };
+  transactionCount: number; netSalesYen: number;
+  discountYen: number; noCharge: { count: number; totalYen: number };
+  taxes: Array<{ taxRateBps: number; taxYen: number }>; taxTotalYen: number;
+  payments: CashSettlementSummary["payments"];
+  products: CashSettlementSummary["products"];
+  cash: { openingYen: number; saleYen: number; returnYen: number; payInYen: number; payOutYen: number; theoreticalYen: number };
+};
+
+function buildSalesFlashDocument(session: { business_date: string; cashbox_id: string; created_at: string }, report: SalesFlashReport): ReceiptDocument {
+  const section = (title: string, rows: Array<{ left: string; right: string }>) => [{ kind: "rule" as const, style: "double" as const }, { kind: "text" as const, value: title }, ...(rows.length ? rows.map((row) => ({ kind: "row" as const, ...row })) : [{ kind: "text" as const, value: "該当なし" }])];
+  const products = [...report.products].sort((a, b) => b.salesYen - a.salesYen || (a.productCode < b.productCode ? -1 : a.productCode > b.productCode ? 1 : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const topProducts = products.slice(0, 10);
+  const restProducts = products.slice(10);
+  return { schemaVersion: 1, contentWidthDots: 384, physicalWidthDots: 416, nodes: [
+    { kind: "reset" }, { kind: "align", value: "center" }, { kind: "emphasis", bold: true, underline: false, invert: false }, { kind: "text", value: "売上速報" }, { kind: "emphasis", bold: false, underline: false, invert: false },
+    { kind: "align", value: "left" },
+    { kind: "text", value: `営業日 ${session.business_date}` }, { kind: "text", value: `現金箱 ${session.cashbox_id}` },
+    { kind: "text", value: `開局日時 ${formatJstDateTime(session.created_at)}` }, { kind: "text", value: `集計日時 ${formatJstDateTime(report.generatedAt)}` },
+    ...section("売上集計", [
+      { left: "売上件数", right: `${report.sales.count}件` },
+      { left: "販売点数", right: `${report.sales.itemCount}点` },
+      { left: "売上合計", right: yen(report.sales.totalYen) },
+      ...(report.returns.count > 0 ? [{ left: "返品件数", right: `${report.returns.count}件` }, { left: "返品額", right: yen(report.returns.totalYen) }] : []),
+      { left: "純売上", right: yen(report.netSalesYen) },
+      { left: "値引き（売上時）", right: yen(report.discountYen) },
+      ...(report.noCharge.count > 0 ? [{ left: "無配（内訳）", right: `${report.noCharge.count}件 ${yen(report.noCharge.totalYen)}` }] : []),
+      { left: "内税額（返品差引後）", right: yen(report.taxTotalYen) },
+      ...report.taxes.map((tax) => ({ left: `内税 ${tax.taxRateBps / 100}%対象`, right: yen(tax.taxYen) })),
+    ]),
+    ...section("決済手段別", report.payments.map((row) => ({ left: `${row.methodName} ${row.salesCount}件`, right: yen(row.salesYen) }))),
+    ...section("商品別（返品差引後）", [
+      ...topProducts.map((row) => ({ left: `${row.name} ×${row.quantity}`, right: yen(row.salesYen) })),
+      ...(restProducts.length ? [{ left: `ほか ${restProducts.length} 行`, right: yen(restProducts.reduce((sum, row) => sum + row.salesYen, 0)) }] : []),
+    ]),
+    ...section("現金", [
+      { left: "準備金", right: yen(report.cash.openingYen) },
+      { left: "現金売上", right: yen(report.cash.saleYen) },
+      ...(report.cash.returnYen > 0 ? [{ left: "返品返金", right: yen(-report.cash.returnYen) }] : []),
+      ...(report.cash.payInYen > 0 ? [{ left: "入金", right: yen(report.cash.payInYen) }] : []),
+      ...(report.cash.payOutYen > 0 ? [{ left: "出金", right: yen(-report.cash.payOutYen) }] : []),
+      { left: "理論現金", right: yen(report.cash.theoreticalYen) },
+    ]),
+    { kind: "rule", style: "single" },
+    { kind: "text", value: "この速報は集計時点の内容です。精算ではありません。" },
+    { kind: "feed", lines: 8 }, { kind: "cut", mode: "partial" },
+  ] };
+}
+
+// 売上速報: 集計と印刷ジョブ・発行監査の登録だけを行い、点検記録・成果物・セッション状態には触れない。
+export function createSalesFlashReport(db: PosDatabase, sessionId: string, input: { actorId?: string; terminalId?: string; eventId?: string }): { printJobId: string; report: SalesFlashReport } {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const session = db.prepare("SELECT event_id, business_date, cashbox_id, state, opening_yen, created_at FROM cash_sessions WHERE session_id=?").get(sessionId) as { event_id: string; business_date: string; cashbox_id: string; state: string; opening_yen: number | null; created_at: string } | undefined;
+    // 別イベントのセッションは存在しないものとして扱い、売上を漏らさない。
+    if (!session || (input.eventId && session.event_id !== input.eventId)) throw new Error("cash session not found");
+    if (session.state !== "open" || session.opening_yen === null) throw new Error("SALES_FLASH_SESSION_NOT_OPEN");
+    const generatedAt = new Date().toISOString();
+    const byType = new Map<string, { count: number; totalYen: number; discountYen: number }>();
+    for (const row of db.prepare("SELECT type, COUNT(*) AS count, COALESCE(SUM(total_yen),0) AS total_yen, COALESCE(SUM(discount_total_yen),0) AS discount_yen FROM transactions WHERE session_id=? GROUP BY type").all(sessionId) as Array<Record<string, unknown>>) {
+      byType.set(String(row.type), { count: Number(row.count), totalYen: Number(row.total_yen), discountYen: Number(row.discount_yen) });
+    }
+    const itemCounts = new Map<string, number>();
+    for (const row of db.prepare("SELECT t.type AS type, COALESCE(SUM(l.quantity),0) AS quantity FROM transactions t LEFT JOIN transaction_lines l ON l.transaction_id=t.transaction_id WHERE t.session_id=? GROUP BY t.type").all(sessionId) as Array<Record<string, unknown>>) {
+      itemCounts.set(String(row.type), Number(row.quantity));
+    }
+    const sale = byType.get("sale") ?? { count: 0, totalYen: 0, discountYen: 0 };
+    const ret = byType.get("return") ?? { count: 0, totalYen: 0, discountYen: 0 };
+    // 無配は値引き（売上時）の内訳として、売上側に限定して数える。
+    const noCharge = db.prepare("SELECT COUNT(DISTINCT ad.transaction_id) AS count, COALESCE(SUM(ad.amount_yen),0) AS total_yen FROM applied_discounts ad JOIN transactions t ON t.transaction_id=ad.transaction_id WHERE t.session_id=? AND t.type='sale' AND ad.kind='no_charge'").get(sessionId) as { count: number; total_yen: number };
+    const taxes = (db.prepare("SELECT ts.tax_rate_bps AS tax_rate_bps, COALESCE(SUM(ts.tax_amount_yen),0) AS tax_yen FROM tax_summaries ts JOIN transactions t ON t.transaction_id=ts.transaction_id WHERE t.session_id=? GROUP BY ts.tax_rate_bps ORDER BY ts.tax_rate_bps").all(sessionId) as Array<Record<string, unknown>>)
+      .map((row) => ({ taxRateBps: Number(row.tax_rate_bps), taxYen: Number(row.tax_yen) }));
+    const movementTotals = new Map<string, number>();
+    for (const row of db.prepare("SELECT type, COALESCE(SUM(amount_yen),0) AS total FROM cash_movements WHERE session_id=? GROUP BY type").all(sessionId) as Array<Record<string, unknown>>) movementTotals.set(String(row.type), Number(row.total));
+    const summary = getCashSettlementSummary(db, sessionId);
+    const report: SalesFlashReport = {
+      sessionId, eventId: session.event_id, businessDate: session.business_date, cashboxId: session.cashbox_id,
+      sessionOpenedAt: String(session.created_at), generatedAt,
+      sales: { count: sale.count, totalYen: sale.totalYen, itemCount: itemCounts.get("sale") ?? 0 },
+      returns: { count: ret.count, totalYen: ret.totalYen, itemCount: itemCounts.get("return") ?? 0 },
+      transactionCount: sale.count + ret.count, netSalesYen: sale.totalYen + ret.totalYen,
+      discountYen: sale.discountYen, noCharge: { count: Number(noCharge.count), totalYen: Number(noCharge.total_yen) },
+      taxes, taxTotalYen: taxes.reduce((sum, tax) => sum + tax.taxYen, 0),
+      payments: summary.payments, products: summary.products,
+      cash: { openingYen: Number(session.opening_yen), saleYen: movementTotals.get("sale") ?? 0, returnYen: movementTotals.get("return") ?? 0, payInYen: movementTotals.get("pay_in") ?? 0, payOutYen: movementTotals.get("pay_out") ?? 0, theoreticalYen: getTheoreticalCash(db, sessionId) },
+    };
+    const document = buildSalesFlashDocument(session, report);
+    const canonicalIr = canonicalizeReceiptDocument(document);
+    const bytes = receiptDocumentToEscPos(document, [], receiptRenderOptions());
+    const jobId = randomUUID();
+    createPrintJobInTransaction(db, { jobId, transactionId: `sales-flash:${sessionId}:${jobId}`, printerId: "receipt-1", documentType: "sales-flash", kind: "original", payload: { escposBase64: Buffer.from(bytes).toString("base64"), salesFlash: report, eventId: session.event_id }, createdAt: generatedAt, source: "event-pos", rendererVersion: "sales-flash-v1", bytesSha256: bytesSha256(bytes), canonicalIr, irSha256: bytesSha256(new TextEncoder().encode(canonicalIr)), expectedBytesLength: bytes.length });
+    db.prepare("INSERT INTO audit_log (event_id, action, entity_type, entity_id, detail_json, created_at) VALUES (?, 'sales_flash_report', 'cash_session', ?, ?, ?)").run(session.event_id, sessionId, JSON.stringify({ actorId: input.actorId ?? null, terminalId: input.terminalId ?? null, printJobId: jobId, transactionCount: report.transactionCount, netSalesYen: report.netSalesYen }), generatedAt);
+    db.exec("COMMIT");
+    return { printJobId: jobId, report };
+  } catch (error) { db.exec("ROLLBACK"); throw error; }
 }
 
 export type CashMovement = { sessionId: string; type: "sale" | "return" | "pay_in" | "pay_out"; amountYen: number; transactionId?: string; reason: string; idempotencyKey?: string; actorId?: string; terminalId?: string; createdAt: string };

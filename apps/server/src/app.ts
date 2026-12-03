@@ -3,7 +3,7 @@ import websocket from "@fastify/websocket";
 import { mkdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { createCashSession, createPrintJob, findCashJournalCandidates, findCashSessionSummary, getCashSessionSummary, getCashSettlementSummary, getCatalog, getPrintJob, getTheoreticalCash, listCatalogs, reopenCashSession, saveCashCheck, saveCashMovement, saveReturnTransaction, saveSaleTransaction, saveCatalog, updatePrintJob, type PosDatabase } from "./db.js";
+import { createCashSession, createPrintJob, createSalesFlashReport, findCashJournalCandidates, findCashSessionSummary, getCashSessionSummary, getCashSettlementSummary, getCatalog, getPrintJob, getTheoreticalCash, listCatalogs, reopenCashSession, saveCashCheck, saveCashMovement, saveReturnTransaction, saveSaleTransaction, saveCatalog, updatePrintJob, type PosDatabase } from "./db.js";
 import { createCashCheck, exportEventCatalog, importEventCatalog, isPrintJobState, parsePaymentSlipCode, type CashCheckKind, type EventCatalog, type PrintJobRequest, type PrintJobStateUpdate } from "@event-pos/contracts";
 import { bytesSha256, receiptDocumentToEscPos } from "@event-pos/escpos";
 import { registerCheckoutRoutes } from "./checkout-routes.js";
@@ -157,6 +157,22 @@ export function buildApp(options: AppOptions): FastifyInstance {
       const message = error instanceof Error ? error.message : "現金実査を保存できません";
       if (message.includes("ACTIVE_DRAFTS_EXIST")) return reply.code(409).send({ error: { code: "ACTIVE_DRAFTS_EXIST", message: "未確定取引があるため精算できません", details: {}, requestId: request.id } });
       return reply.code(400).send({ error: { code: "INVALID_CASH_CHECK", message, details: {}, requestId: request.id } });
+    }
+  });
+  app.post<{ Params: { sessionId: string }; Body: { terminalId?: string } }>("/api/v1/cash-sessions/:sessionId/sales-flash-reports", async (request, reply) => {
+    const authEnabled = options.requireAuth ?? options.requireCashAuth ?? false;
+    let actor: ReturnType<typeof requireAuthActor>;
+    try { actor = requireAuthActor(options.database, request, "manager", authEnabled); }
+    catch (err) { return reply.code(err instanceof AuthError ? err.status : 401).send({ error: { code: err instanceof AuthError ? err.code : "AUTH_REQUIRED", message: err instanceof Error ? err.message : "責任者をサインオンしてください", details: {}, requestId: request.id } }); }
+    try {
+      const result = createSalesFlashReport(options.database, request.params.sessionId, { actorId: actor.staffId, ...(authEnabled ? { eventId: actor.eventId } : {}), ...(request.body?.terminalId ? { terminalId: request.body.terminalId } : {}) });
+      printQueue?.trigger();
+      return reply.code(201).send(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "売上速報を印刷できません";
+      if (message === "cash session not found") return reply.code(404).send({ error: "cash_session_not_found" });
+      if (message === "SALES_FLASH_SESSION_NOT_OPEN") return reply.code(409).send({ error: { code: "SALES_FLASH_SESSION_NOT_OPEN", message: "営業中（準備金登録済み）のレジでのみ売上速報を印刷できます", details: {}, requestId: request.id } });
+      return reply.code(400).send({ error: { code: "SALES_FLASH_FAILED", message, details: {}, requestId: request.id } });
     }
   });
   app.get<{ Params: { sessionId: string }; Querystring: { differenceYen?: string; limit?: string; from?: string; to?: string; occurredAt?: string; actorId?: string; terminalId?: string; type?: "sale" | "return" | "pay_in" | "pay_out" } }>("/api/v1/cash-sessions/:sessionId/journal-candidates", async (request, reply) => {
