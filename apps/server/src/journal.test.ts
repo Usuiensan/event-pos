@@ -52,6 +52,67 @@ describe("ジャーナル参照", () => {
     expect(other.json().transactions.map((row: { transactionId: string }) => row.transactionId)).not.toContain("t-legacy-refund");
   });
 
+  it("別レジでの全部返品は返金レジのジャーナルとレシートに記録される（F-140）", async () => {
+    const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
+    const catalog = { eventId: "event-j", products: [{ productCode: "00000001", name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 10 } }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
+    expect((await app.inject({ method: "PUT", url: "/api/v1/events/event-j/catalog", payload: catalog })).statusCode).toBe(200);
+    await openRegisterForTest(app, "event-j", "2026-11-29", "register-1");
+    let draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId: "event-j", staffId: "001", terminalId: "register-1", businessDate: "2026-11-29" } })).json();
+    const line = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
+    expect(line.statusCode).toBe(201); draft = line.json();
+    const payment = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/payments`, headers: { "if-match": String(draft.version) }, payload: { kind: "cash", amountYen: 500, tenderedYen: 500 } });
+    expect(payment.statusCode).toBe(201);
+    const sale = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/finalize`, headers: { "idempotency-key": "journal-cross-register-sale" }, payload: { version: payment.json().version } });
+    expect(sale.statusCode).toBe(201);
+    const originalTransactionId = sale.json().transactionId as string;
+    const returnSessionId = await openRegisterForTest(app, "event-j", "2026-11-29", "register-2");
+    const returnRequest = {
+      method: "POST" as const,
+      url: `/api/v1/transactions/${originalTransactionId}/full-return`,
+      headers: { "idempotency-key": "journal-cross-register-return" },
+      payload: { cashSessionId: returnSessionId, terminalId: "terminal-2", reason: "購入取消" },
+    };
+    const returned = await app.inject(returnRequest);
+    expect(returned.statusCode).toBe(201);
+    const { transactionId, printJobId } = returned.json();
+
+    const retry = await app.inject(returnRequest);
+    expect(retry.statusCode).toBe(201);
+    expect(retry.json()).toEqual(returned.json());
+    const duplicate = await app.inject({ ...returnRequest, headers: { "idempotency-key": "journal-cross-register-duplicate" } });
+    expect(duplicate.statusCode).toBe(409);
+
+    expect(db.prepare(`
+      SELECT s.cashbox_id AS registerId, m.terminal_id AS terminalId, m.amount_yen AS yen
+      FROM cash_movements m JOIN cash_sessions s ON s.session_id=m.session_id
+      WHERE m.transaction_id=? AND m.type='return'
+    `).all(transactionId)).toEqual([{ registerId: "register-2", terminalId: "terminal-2", yen: 500 }]);
+
+    const detail = await app.inject({ method: "GET", url: `/api/v1/transactions/${transactionId}/journal` });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().header).toMatchObject({ registerId: "register-2", originalTransactionId });
+
+    const journalUrl = "/api/v1/events/event-j/journal?date=2026-11-29";
+    const refundList = await app.inject({ method: "GET", url: `${journalUrl}&registerId=register-2&type=return` });
+    expect(refundList.statusCode).toBe(200);
+    expect(refundList.json().transactions).toEqual([expect.objectContaining({ transactionId, totalYen: -500 })]);
+    const originalList = await app.inject({ method: "GET", url: `${journalUrl}&registerId=register-1` });
+    expect(originalList.statusCode).toBe(200);
+    expect(originalList.json().transactions).toEqual([expect.objectContaining({ transactionId: originalTransactionId, type: "sale" })]);
+
+    const job = db.prepare(`
+      SELECT j.receipt_snapshot_json, j.printer_id, o.printer_id AS queue_printer_id
+      FROM print_jobs j JOIN printer_operations o ON o.operation_id=j.operation_id
+      WHERE j.job_id=?
+    `).get(printJobId) as { receipt_snapshot_json: string; printer_id: string; queue_printer_id: string };
+    expect(job).toMatchObject({ printer_id: "register-2", queue_printer_id: "receipt-1" });
+    expect(JSON.parse(job.receipt_snapshot_json)).toMatchObject({
+      registerNo: "2",
+      originalReceiptNumber: sale.json().publicReferenceDisplay,
+      businessDate: "2026-11-29",
+    });
+  });
+
   it("別営業日の全部返品は返品日のジャーナルに載る（F-111）", async () => {
     const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
     const catalog = { eventId: "event-j", products: [{ productCode: "00000001", name: "試験商品", priceInclTax: 110, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 10 } }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
