@@ -384,11 +384,35 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     setParkedDraftsLoading(true);
     void checkoutApi.getParkedDrafts(registerId, catalog.eventId).then(setParkedDrafts).catch((error) => showSystemError(errorMessage(error), error)).finally(() => setParkedDraftsLoading(false));
   };
-  const parkCurrentDraft = (onSuccess?: () => void) => {
-    const draft = draftRef.current;
+  const parkCurrentDraft = async (onSuccess?: () => void) => {
+    const draft = serverDraft;
     if (!draft || activeCart.length === 0) return showOperationError("保留する明細がありません。");
     if (draft.state !== "editing") return showOperationError("支払前の登録明細だけ保留できます。");
-    void checkoutApi.parkDraft(draft.draftId, terminalId).then((result) => { clearDraft(); setScanNotice(`保留しました（受付番号 ${result.parkReferenceDisplay}）`); refreshParkedDrafts(); onSuccess?.(); }).catch((error) => showSystemError(errorMessage(error), error));
+    // 営業・レジの切り替えで下書きの定期取得も切り替わる。
+    const refresh = draftRefreshRef.current;
+    const currentDraft = () => {
+      const current = draftRef.current;
+      return draftRefreshRef.current === refresh && current?.draftId === draft.draftId ? current : null;
+    };
+    try {
+      const result = await checkoutApi.parkDraft(draft.draftId, draft.version, terminalId);
+      const current = currentDraft();
+      if (!current || current.version > draft.version + 1) return;
+      clearDraft();
+      setScanNotice(`保留しました（受付番号 ${result.parkReferenceDisplay}）`);
+      refreshParkedDrafts();
+      onSuccess?.();
+    } catch (error) {
+      if (!currentDraft()) return;
+      if (error instanceof CheckoutApiError && error.status === 409) {
+        if (error.code !== "DRAFT_VERSION_CONFLICT") return showOperationError(error.message);
+        showOperationError("別端末で会計が更新されました。明細を確認してから保留してください");
+        const latest = await checkoutApi.getDraft(draft.draftId).catch(() => null);
+        if (latest && currentDraft()) applyDraft(latest);
+      } else {
+        showSystemError(errorMessage(error), error);
+      }
+    }
   };
   const resumeParkedDraft = (parkReference: string) => {
     void checkoutApi.resumeParkedDraft(registerId, parkReference, terminalId, catalog.eventId).then((draft) => { applyDraft(draft, true); setShowParkedDrafts(false); setScanNotice(`保留中の受付番号 ${parkReference} を呼び戻しました`); }).catch((error) => { if (error instanceof CheckoutApiError && error.code === "PARK_RESUME_BLOCKED") showOperationError("現在の会計に明細があるため、呼び戻せません。"); else showSystemError(errorMessage(error), error); });

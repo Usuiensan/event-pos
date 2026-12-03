@@ -13,9 +13,9 @@ const catalog = { eventId: "feature-event", event: { name: "機能試験イベ�
   { productCode: "00000002", name: "無管理商品", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: null } },
 ], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
 
-async function setup(realtimeHub?: RealtimeHub) {
+async function setup(realtimeHub?: RealtimeHub, testCatalog = catalog) {
   const db = openDatabase(); const app = buildApp({ database: db, ...(realtimeHub ? { realtimeHub } : {}) }); apps.push(app);
-  expect((await app.inject({ method: "PUT", url: "/api/v1/events/feature-event/catalog", payload: catalog })).statusCode).toBe(200);
+  expect((await app.inject({ method: "PUT", url: "/api/v1/events/feature-event/catalog", payload: testCatalog })).statusCode).toBe(200);
   const cashSessionId = await openRegisterForTest(app, "feature-event", "2026-08-02", "register-1");
   return { app, db, cashSessionId };
 }
@@ -37,9 +37,9 @@ describe("在庫残数・領収書・会計保留", () => {
   it("保留中は変更できず、番号で呼び戻せる", async () => {
     const { app } = await setup();
     let draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId: "feature-event", staffId: "001", terminalId: "register-1", businessDate: "2026-08-02" } })).json();
-    const empty = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, payload: { terminalId: "register-1" } }); expect(empty.statusCode).toBe(400); expect(empty.json().error.code).toBe("PARK_EMPTY");
+    const empty = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, headers: { "if-match": String(draft.version) }, payload: { terminalId: "register-1" } }); expect(empty.statusCode).toBe(400); expect(empty.json().error.code).toBe("PARK_EMPTY");
     const line = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } }); draft = line.json();
-    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, payload: { terminalId: "register-1" } }); expect(parked.statusCode).toBe(201);
+    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, headers: { "if-match": String(draft.version) }, payload: { terminalId: "register-1" } }); expect(parked.statusCode).toBe(201);
     const parkedJson = parked.json(); expect((await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(parkedJson.version ?? 2) }, payload: { productCode: "00000001" } })).statusCode).toBe(409);
     const fresh = await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId: "feature-event", staffId: "001", terminalId: "register-1", businessDate: "2026-08-02" } }); expect(fresh.statusCode).toBe(201); expect(fresh.json().draftId).not.toBe(draft.draftId);
     const freshLine = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${fresh.json().draftId}/lines`, headers: { "if-match": String(fresh.json().version) }, payload: { productCode: "00000001" } });
@@ -130,6 +130,70 @@ describe("保留・呼戻しと顧客画面", () => {
     return { app, db, draft: added.json<SaleDraftDto>(), notify: vi.spyOn(hub, "notify") };
   }
 
+  it("表示中の版が古いと保留を拒否し、確認済みの版で保留票を作る（F-141）", async () => {
+    const product = { ...catalog.products[0]!, priceInclTax: 500 };
+    const { app, db } = await setup(undefined, { ...catalog, products: [product] });
+    const started = (await startDraft(app)).json<SaleDraftDto>();
+    const draftUrl = `/api/v1/sale-drafts/${started.draftId}`;
+    const addLine = (version: number) => app.inject({
+      method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": String(version) },
+      payload: { productCode: product.productCode },
+    });
+    const displayed = (await addLine(started.version)).json<SaleDraftDto>();
+    expect(displayed).toMatchObject({ version: 2, calculation: { totalYen: 500 } });
+    const updated = await addLine(displayed.version);
+    expect(updated.statusCode).toBe(201);
+    const latest = updated.json<SaleDraftDto>();
+    const ageRequest = await app.inject({
+      method: "POST", url: `/api/v1/registers/${registerId}/age-confirmation-requests`,
+      payload: { draftId: started.draftId, minimumAge: 20 },
+    });
+    expect(ageRequest.statusCode).toBe(201);
+    const ageStatusUrl = `/api/v1/registers/${registerId}/customer-display-status?eventId=${catalog.eventId}`;
+    const beforeAge = (await app.inject(ageStatusUrl)).json().ageConfirmation;
+    expect(beforeAge).toMatchObject({ requestId: ageRequest.json().requestId, state: "requested" });
+    const counters = db.prepare("SELECT * FROM public_reference_counters");
+    const beforeCounters = counters.all();
+    const tickets = db.prepare("SELECT job_id, payload_json FROM print_jobs WHERE document_type='park_ticket'");
+    const audits = db.prepare("SELECT entity_id FROM audit_log WHERE action='sale_draft_parked'");
+    const park = (version?: string) => app.inject({
+      method: "POST", url: `${draftUrl}/park`,
+      headers: version === undefined ? {} : { "if-match": version },
+      payload: { terminalId: registerId },
+    });
+
+    const stale = await park(String(displayed.version));
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe("DRAFT_VERSION_CONFLICT");
+    for (const version of [undefined, "invalid"]) {
+      const rejected = await park(version);
+      expect(rejected.statusCode).toBe(428);
+      expect(rejected.json().error.code).toBe("IF_MATCH_REQUIRED");
+    }
+    expect((await app.inject(draftUrl)).json()).toMatchObject({
+      state: "editing", version: 3, lines: [{ quantity: 2 }], calculation: { totalYen: 1_000 },
+    });
+    expect(counters.all()).toEqual(beforeCounters);
+    expect(tickets.all()).toEqual([]);
+    expect(audits.all()).toEqual([]);
+    expect((await app.inject(ageStatusUrl)).json().ageConfirmation).toEqual(beforeAge);
+
+    const parked = await park(String(latest.version));
+    expect(parked.statusCode).toBe(201);
+    const { draftId, printJobId } = parked.json();
+    expect(draftId).toBe(started.draftId);
+    expect((await app.inject(draftUrl)).json()).toMatchObject({
+      state: "parked", version: latest.version + 1, lines: latest.lines, calculation: latest.calculation,
+    });
+    const [ticket] = tickets.all() as Array<{ job_id: string; payload_json: string }>;
+    expect(ticket?.job_id).toBe(printJobId);
+    expect(JSON.parse(ticket!.payload_json).document.nodes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "row", left: product.name, right: "2点" }),
+      expect.objectContaining({ kind: "text", value: "合計 ¥1,000" }),
+    ]));
+    expect(audits.all()).toEqual([{ entity_id: draftId }]);
+  });
+
   it("保留の監査に失敗したら印刷ジョブ・受付番号・下書きの変更を残さない", async () => {
     const { app, db, draft, notify } = await setupDraftWithLine();
     const counters = db.prepare("SELECT * FROM public_reference_counters");
@@ -140,7 +204,7 @@ describe("保留・呼戻しと顧客画面", () => {
       WHEN NEW.action = 'sale_draft_parked'
       BEGIN SELECT RAISE(ABORT, '保留監査の失敗'); END`);
 
-    const failed = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, payload: { terminalId: registerId } });
+    const failed = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, headers: { "if-match": String(draft.version) }, payload: { terminalId: registerId } });
     expect(failed.statusCode).toBe(500);
     expect(db.prepare("SELECT job_id FROM print_jobs WHERE document_type='park_ticket'").all()).toEqual([]);
     expect(operations.all()).toEqual(operationsBefore);
@@ -153,7 +217,7 @@ describe("保留・呼戻しと顧客画面", () => {
   it("保留すると顧客画面の状態とバージョンを更新して通知する", async () => {
     const { app, draft, notify } = await setupDraftWithLine();
     const before = (await app.inject(displayUrl)).json();
-    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, payload: { terminalId: registerId } });
+    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, headers: { "if-match": String(draft.version) }, payload: { terminalId: registerId } });
     expect(parked.statusCode).toBe(201);
 
     const after = (await app.inject(displayUrl)).json();
@@ -167,7 +231,7 @@ describe("保留・呼戻しと顧客画面", () => {
 
   it("空の会計から呼び戻すと顧客画面に復元した明細と合計を表示して通知する", async () => {
     const { app, draft, notify } = await setupDraftWithLine();
-    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, payload: { terminalId: registerId } });
+    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, headers: { "if-match": String(draft.version) }, payload: { terminalId: registerId } });
     expect(parked.statusCode).toBe(201);
     const empty = await startDraft(app);
     expect(empty.statusCode).toBe(201);
@@ -418,7 +482,7 @@ describe("長い商品名の保留票（F-061）", () => {
     const draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId: "longname-feature-event", staffId: "001", terminalId: "register-1", businessDate: "2026-08-02" } })).json();
     const line = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
     expect(line.statusCode).toBe(201);
-    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, payload: { terminalId: "register-1" } });
+    const parked = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/park`, headers: { "if-match": String(line.json().version) }, payload: { terminalId: "register-1" } });
     expect(parked.statusCode).toBe(201);
     expect(db.prepare("SELECT COUNT(*) AS count FROM print_jobs WHERE document_type='park_ticket'").get()).toEqual({ count: 1 });
   });

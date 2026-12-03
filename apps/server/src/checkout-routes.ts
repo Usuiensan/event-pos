@@ -33,7 +33,7 @@ type PrintQueue = { trigger(): void };
 export type CheckoutRouteOptions = { database: PosDatabase; printQueue?: PrintQueue; checkoutFailureInjector?: FailureInjector; realtimeHub?: RealtimeHub; drawerEnabled?: boolean; authRequired?: boolean };
 
 function headerValue(value: string | string[] | undefined): string | undefined { return Array.isArray(value) ? value[0] : value; }
-function ifMatch(headers: Record<string, string | string[] | undefined>): number {
+export function ifMatch(headers: Record<string, string | string[] | undefined>): number {
   const raw = headerValue(headers["if-match"])?.replace(/^W\//, "").replace(/^"|"$/g, "");
   const version = Number(raw);
   if (!raw || !Number.isSafeInteger(version) || version < 1) throw new CheckoutError(428, "IF_MATCH_REQUIRED", "If-Matchに販売ドラフトのversionが必要です");

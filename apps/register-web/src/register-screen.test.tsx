@@ -3,11 +3,14 @@ import { expect, it, vi } from "vitest";
 import { buildApp } from "../../server/src/app.js";
 import { openDatabase } from "../../server/src/db.js";
 import { signInForTest } from "../../server/src/test-support.js";
-import type { AuthActor } from "./checkout-api.js";
+import type { AuthActor, CheckoutDraft } from "./checkout-api.js";
 
 const hooks = vi.hoisted(() => ({
   states: new Map<number, unknown>(),
   cursor: 0,
+  refCursor: 0,
+  refs: [] as Array<{ current: unknown }>,
+  layouts: [] as Array<{ run: () => void | (() => void); deps: readonly unknown[] | undefined }>,
   effects: [] as Array<{ run: () => void; deps: readonly unknown[] | undefined }>,
   root: undefined as unknown,
 }));
@@ -21,8 +24,8 @@ vi.mock("react-dom/client", () => ({
 vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(),
   useEffect: (run: () => void, deps?: readonly unknown[]) => { hooks.effects.push({ run, deps }); },
-  useLayoutEffect: () => undefined,
-  useRef: (current: unknown) => ({ current }),
+  useLayoutEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => { hooks.layouts.push({ run, deps }); },
+  useRef: (current: unknown) => hooks.refs[hooks.refCursor++] ??= { current },
   useMemo: (calculate: () => unknown) => calculate(),
   useState: (initial: unknown) => {
     const index = hooks.cursor++;
@@ -64,7 +67,7 @@ async function setup(responsibleNumber: string) {
     ],
   };
   vi.stubGlobal("document", { getElementById: () => ({}) });
-  vi.stubGlobal("window", { location: { search: "?register=1&role=staff", port: "" }, setInterval: vi.fn() });
+  vi.stubGlobal("window", { location: { search: "?register=1&role=staff", port: "" }, setInterval: vi.fn(), clearInterval: vi.fn() });
   vi.stubGlobal("localStorage", { getItem: () => null });
   const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog });
   expect(saved.statusCode, saved.body).toBe(200);
@@ -88,8 +91,10 @@ async function setup(responsibleNumber: string) {
 }
 
 function renderApp(appNode: { type: (props: unknown) => ReactNode; props: unknown }, seeds?: Map<number, unknown>) {
-  if (seeds) hooks.states = new Map(seeds);
+  if (seeds) { hooks.states = new Map(seeds); hooks.refs = []; }
   hooks.cursor = 0;
+  hooks.refCursor = 0;
+  hooks.layouts = [];
   hooks.effects = [];
   return appNode.type(appNode.props);
 }
@@ -181,7 +186,7 @@ async function reprintScenario(staffMember: Record<string, unknown>) {
   const product = { productCode: "00000001", name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } };
   const catalog = { eventId, products: [product], quickEntries: [], staffMembers: [staffMember] };
   vi.stubGlobal("document", { getElementById: () => ({}) });
-  vi.stubGlobal("window", { location: { search: "?register=1&role=staff", port: "" }, setInterval: vi.fn() });
+  vi.stubGlobal("window", { location: { search: "?register=1&role=staff", port: "" }, setInterval: vi.fn(), clearInterval: vi.fn() });
   vi.stubGlobal("localStorage", { getItem: () => null });
   const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog });
   expect(saved.statusCode, saved.body).toBe(200);
@@ -319,6 +324,76 @@ it("営業終了の409拒否理由は同じ営業・レジの定期取得に成�
     await vi.waitFor(() => expect(alerts()).toContain(retryRejection.message));
   } finally {
     intervals.mockRestore();
+    vi.unstubAllGlobals();
+    await app.close();
+  }
+});
+
+it.each([
+  { title: "同じ会計の最新版を表示する", switchDraft: false },
+  { title: "別の会計に切り替わったら再取得の応答を反映しない", switchDraft: true },
+])("保留が競合したら$title（F-141）", async ({ switchDraft }) => {
+  const { app, actor, catalog, businessSession, cashSession, appNode } = await setup("001");
+  const displayed = {
+    draftId: "park-draft", eventId: catalog.eventId, registerId: "register-1",
+    businessDate: businessSession.businessDate, sessionNo: businessSession.sessionNo, state: "editing", version: 2,
+    lines: [{ lineId: "line-1", productCode: "00000001", name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", quantity: 1, status: "active" }],
+    calculation: { discounts: [], lines: [], totalYen: 500 }, payments: [], ageVerifications: [],
+    createdAt: "2026-12-02T00:00:00.000Z", updatedAt: "2026-12-02T00:00:00.000Z",
+  } as unknown as CheckoutDraft;
+  const latest = {
+    ...displayed, version: 3, lines: [{ ...displayed.lines[0], quantity: 2 }],
+    calculation: { ...displayed.calculation, totalYen: 1_000 },
+  };
+  const draftUrl = `/api/v1/sale-drafts/${displayed.draftId}`;
+  let resolveRecovery!: (response: Response) => void;
+  const recovery = new Promise<Response>((resolve) => { resolveRecovery = resolve; });
+  let registerDraft = displayed;
+  const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url.includes("/sale-draft?")) return Response.json(registerDraft);
+    if (url === `${draftUrl}/park`) return Response.json({ error: { code: "DRAFT_VERSION_CONFLICT" } }, { status: 409 });
+    if (url === draftUrl) return recovery;
+    throw new Error(`想定外のリクエスト: ${url}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  try {
+    const screen = () => renderApp(appNode);
+    renderApp(appNode, baseSeeds(actor, catalog, businessSession, cashSession, [[38, true]]));
+    const stop = hooks.layouts.find(({ deps }) => deps?.[0] === actor && deps.includes(cashSession.session_id))!.run();
+    try {
+      const parkButton = () => findButton(screen(), "この会計を保留する");
+      await vi.waitFor(() => expect(parkButton()).toBeDefined());
+      const containsText = (text: string) => allElements(screen()).some(({ props }) => Children.toArray(props.children as ReactNode).join("") === text);
+      expect(containsText("500円")).toBe(true);
+
+      const park = (parkButton()!.props.onClick as () => Promise<void>)();
+      await vi.waitFor(() => expect(fetch.mock.calls.filter(([url]) => url === draftUrl)).toHaveLength(1));
+      const [, init] = fetch.mock.calls.find(([url]) => url === `${draftUrl}/park`)!;
+      expect(new Headers(init?.headers).get("if-match")).toBe("2");
+      expect(containsText("500円")).toBe(true);
+      expect(allElements(screen()).map(({ props }) => props.error)).toContainEqual({
+        kind: "operation", message: "別端末で会計が更新されました。明細を確認してから保留してください",
+      });
+
+      if (switchDraft) {
+        registerDraft = {
+          ...displayed, draftId: "next-draft", createdAt: "2026-12-02T00:01:00.000Z", calculation: { ...displayed.calculation, totalYen: 750 },
+        };
+        const [poll] = vi.mocked(window.setInterval).mock.calls[0]!;
+        (poll as () => void)();
+        await vi.waitFor(() => expect(containsText("750円")).toBe(true));
+      }
+
+      resolveRecovery(Response.json(latest));
+      await park;
+      expect(containsText(switchDraft ? "750円" : "1,000円")).toBe(true);
+      expect(parkButton()).toBeDefined();
+      expect(fetch.mock.calls.filter(([url]) => url === `${draftUrl}/park`)).toHaveLength(1);
+    } finally {
+      stop?.();
+    }
+  } finally {
     vi.unstubAllGlobals();
     await app.close();
   }

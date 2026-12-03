@@ -112,7 +112,7 @@ describe("責任者運用ダッシュボード", () => {
     expect(await closingBlockers("2026-08-04")).toEqual([]);
 
     const draftUrl = `/api/v1/sale-drafts/${draftId}`;
-    const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, payload: { terminalId: registerId } });
+    const parked = await app.inject({ method: "POST", url: `${draftUrl}/park`, headers: { "if-match": String(claimed.json().version) }, payload: { terminalId: registerId } });
     expect(parked.statusCode).toBe(201);
     expect(await closingBlockers()).toMatchObject([{ holdId, state: "claimed" }]);
 

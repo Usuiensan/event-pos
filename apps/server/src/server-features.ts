@@ -6,8 +6,8 @@ import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { createPrintJobInTransaction } from "./db.js";
 import type { PosDatabase } from "./db.js";
-import { CheckoutError, allocatePublicReference, cancelDraftAgeRequests, getSaleDraft, restoreHoldsForCanceledDraft, updateProjection } from "./checkout-store.js";
-import { notifyDraft } from "./checkout-routes.js";
+import { CheckoutError, allocatePublicReference, assertDraftVersion, cancelDraftAgeRequests, getSaleDraft, restoreHoldsForCanceledDraft, updateProjection } from "./checkout-store.js";
+import { ifMatch, notifyDraft } from "./checkout-routes.js";
 import { assertRegisterOpen } from "./business-store.js";
 import { AuthError, requireAuthActor } from "./auth.js";
 import { uuidV7 } from "./ids.js";
@@ -125,6 +125,7 @@ export function registerServerFeatureRoutes(app: FastifyInstance, options: Optio
   app.post<{ Params: { draftId: string }; Body: { terminalId: string } }>("/api/v1/sale-drafts/:draftId/park", async (request, reply) => {
     try {
       const auth = requireAuthActor(options.database, request, "operator", options.authRequired);
+      const version = ifMatch(request.headers);
       const now = new Date().toISOString();
       let reference: ReturnType<typeof allocatePublicReference>;
       let printJobId: string;
@@ -132,6 +133,7 @@ export function registerServerFeatureRoutes(app: FastifyInstance, options: Optio
       options.database.exec("BEGIN IMMEDIATE");
       try {
         const draft = getSaleDraft(options.database, request.params.draftId);
+        assertDraftVersion(draft.draftId, draft.version, version);
         if (!request.body?.terminalId) throw new CheckoutError(400, "PARK_INPUT_INVALID", "terminalIdが必要です");
         if (!draft.lines.some((line) => line.status === "active")) throw new CheckoutError(400, "PARK_EMPTY", "明細がない会計は保留できません");
         if (!options.database.prepare("SELECT 1 FROM sale_drafts WHERE draft_id=? AND state IN ('editing','payment')").get(draft.draftId)) throw new CheckoutError(409, "DRAFT_NOT_EDITABLE", "この販売ドラフトは保留できません");
