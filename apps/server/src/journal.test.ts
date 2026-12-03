@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "./app.js";
 import { openDatabase } from "./db.js";
+import { PrinterHostFailure, type PrinterHost } from "./print-queue.js";
 import { openRegisterForTest } from "./test-support.js";
 
 describe("ジャーナル参照", () => {
@@ -89,5 +90,53 @@ describe("ジャーナル参照", () => {
     db.prepare("INSERT INTO print_jobs(job_id,transaction_id,printer_id,document_type,kind,payload_json,created_at,state,updated_at,source) VALUES (?,?,?,?,?,?,?,?,?,?)").run("job-1", id, "receipt-1", "receipt", "original", "{}", "2026-10-31T09:03:00.000Z", "completed", "2026-10-31T09:03:00.000Z", "test");
     const response = await app.inject({ method: "GET", url: `/api/v1/transactions/${id}/journal` });
     expect(response.statusCode).toBe(200); expect(response.json()).toMatchObject({ header: { publicReference: "1000-0013" }, lines: [{ name: "商品A", quantity: 1 }], discounts: [{ label: "会員値引", amountYen: 100 }], payments: [{ methodName: "現金", amountYen: 900 }], taxSummaries: [{ taxRateBps: 1000 }], printJobs: [{ jobId: "job-1", state: "completed" }], hasOfficialReceipt: false });
+  });
+
+  it("ジャーナル詳細で初回と再印刷を種別と元ジョブ参照で区別できる（F-144）", async () => {
+    const sent: string[] = [];
+    const printerHost: PrinterHost = {
+      async accept(job) {
+        if (job.documentType === "receipt") sent.push(job.jobId);
+        if (job.documentType === "receipt" && job.kind === "original") {
+          throw new PrinterHostFailure({ code: "TIMEOUT", message: "送信後に応答なし", acceptedBytes: 0, notSentProven: false, retryable: false, deviceFault: false });
+        }
+        return { jobId: job.jobId, bytesSha256: job.bytesSha256!, payloadLength: job.expectedBytesLength!, acceptedBytes: job.expectedBytesLength!, completionEvidence: "transport_accepted", duplicate: false };
+      },
+    };
+    const db = openDatabase(); const app = buildApp({ database: db, printerHost }); apps.push(app);
+    const eventId = "journal-reprint-event"; const businessDate = "2026-08-03"; const registerId = "register-1";
+    const catalog = { eventId, products: [{ productCode: "00000001", name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "管理者", role: "admin" }, { responsibleNumber: "002", displayName: "担当者", role: "operator" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog })).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, registerId);
+    const started = await app.inject({ method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`, payload: { eventId, businessDate, staffId: "001", terminalId: registerId } });
+    expect(started.statusCode).toBe(201);
+    const lined = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${started.json().draftId}/lines`, headers: { "if-match": String(started.json().version) }, payload: { productCode: "00000001" } });
+    expect(lined.statusCode).toBe(201);
+    const paid = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${started.json().draftId}/payments`, headers: { "if-match": String(lined.json().version) }, payload: { kind: "cash", tenderedYen: 500 } });
+    expect(paid.statusCode).toBe(201);
+    const finalized = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${started.json().draftId}/finalize`, headers: { "idempotency-key": "journal-reprint-sale" }, payload: { version: paid.json().version } });
+    expect(finalized.statusCode).toBe(201);
+    const tx = finalized.json();
+    const settled = async (jobId: string) => {
+      for (let retry = 0; retry < 100; retry++) {
+        const job = (await app.inject({ method: "GET", url: `/api/v1/print-jobs/${jobId}` })).json();
+        if (job.state === "completed" || job.state === "failed") return job;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error("印刷ジョブが終端状態に到達しない");
+    };
+    const original = await settled(tx.printJobId);
+    expect(original.deliveryCertainty).toBe("unknown");
+    const reprint = await app.inject({ method: "POST", url: `/api/v1/transactions/${tx.transactionId}/reprints`, headers: { "x-pos-role": "manager", "x-pos-actor-id": "001" }, payload: { sourcePrintJobId: original.jobId, reason: "紙面を確認", physicalOutcome: "not_printed", riskAccepted: false } });
+    expect(reprint.statusCode).toBe(201);
+    const copied = await settled(reprint.json().jobId);
+    expect(copied.kind).toBe("reprint");
+    expect(sent).toEqual([original.jobId, copied.jobId]);
+    const journal = await app.inject({ method: "GET", url: `/api/v1/transactions/${tx.transactionId}/journal` });
+    expect(journal.statusCode).toBe(200);
+    const jobs = journal.json().printJobs as Array<Record<string, unknown>>;
+    expect(jobs).toHaveLength(2);
+    expect(jobs.find((job) => job.jobId === original.jobId)).toMatchObject({ documentType: "receipt", kind: "original", sourceJobId: null, state: "failed", deliveryCertainty: "unknown" });
+    expect(jobs.find((job) => job.jobId === copied.jobId)).toMatchObject({ documentType: "receipt", kind: "reprint", sourceJobId: original.jobId, state: "completed", deliveryCertainty: "accepted" });
   });
 });
