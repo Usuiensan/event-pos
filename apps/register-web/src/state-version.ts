@@ -20,7 +20,13 @@ export function shouldApplyDraft(current: CheckoutDraft | null, incoming: Checko
     return incoming.updatedAt >= current.updatedAt;
   }
   const incomingActive = isActiveDraft(incoming.state);
-  if (!incomingActive && (isActiveDraft(current.state) || current.state === "completed")) return false;
+  if (!incomingActive && isActiveDraft(current.state)) return false;
+  if (!incomingActive && current.state === "completed") {
+    // サーバーが正（F-156）。完了表示中でも、レジ別取得が選んだ別会計の保留・中止は
+    // サーバーの最新状態として即時に反映する。同等時刻はサーバー側の選択順
+    // （保留・中止優先）に従い、それより古い別会計は遅れて届いた応答として捨てる。
+    return incoming.updatedAt >= current.updatedAt;
+  }
   if (incomingActive && (current.state === "canceled" || current.state === "completed")) return true;
   return incoming.createdAt >= current.createdAt;
 }
