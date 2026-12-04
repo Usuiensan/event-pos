@@ -115,6 +115,33 @@ describe("server foundation", () => {
     expect(mismatch.json()).toMatchObject({ error: { code: "INVALID_CASH_CHECK", message: "idempotency key payload mismatch" } });
   });
 
+  it("理論現金が負でも新規の中間点検と精算を記録できる（F-158）", async () => {
+    const database = openDatabase(); const app = buildApp({ database }); apps.push(app);
+    const sessionId = "negative-cash-new-checks";
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId, eventId: "event-ui", businessDate: "2026-08-03" } })).statusCode).toBe(201);
+    expect((await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/opening`, payload: { counted: [] } })).statusCode).toBe(201);
+    const movement = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/movements`, payload: { type: "pay_out", amountYen: 100, reason: "両替用の出金", idempotencyKey: "negative-balance-payout-2", actorId: "001", terminalId: "register-1" } });
+    expect(movement.statusCode).toBe(201);
+    expect((await app.inject({ method: "GET", url: `/api/v1/cash-sessions/${sessionId}` })).json().theoreticalYen).toBe(-100);
+    // 新規の中間点検は負の理論現金を過不足として記録できる。
+    const interim = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/interim`, headers: { "idempotency-key": "negative-interim-new" }, payload: { counted: [] } });
+    expect(interim.statusCode).toBe(201);
+    expect(interim.json()).toMatchObject({ theoreticalYen: -100, countedYen: 0, differenceYen: 100 });
+    // 翌日残し額が実査額を超える精算は、理論現金が負でも従来どおり拒否する。
+    const badClosing = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/closing`, payload: { counted: [], carryoverYen: 1 } });
+    expect(badClosing.statusCode).toBe(400);
+    expect(badClosing.json()).toMatchObject({ error: { code: "INVALID_CASH_CHECK", message: "翌日残し額が実査額を超えています" } });
+    expect((await app.inject({ method: "GET", url: `/api/v1/cash-sessions/${sessionId}` })).json().state).toBe("open");
+    // 精算は負の理論現金でも記録でき、セッションが閉じる。
+    const closing = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/closing`, headers: { "idempotency-key": "negative-closing" }, payload: { counted: [] } });
+    expect(closing.statusCode).toBe(201);
+    expect(closing.json()).toMatchObject({ theoreticalYen: -100, countedYen: 0, differenceYen: 100 });
+    const after = await app.inject({ method: "GET", url: `/api/v1/cash-sessions/${sessionId}` });
+    expect(after.json().state).toBe("closed");
+    expect(after.json().checks.filter((check: { kind: string }) => check.kind === "interim")).toHaveLength(1);
+    expect(after.json().checks.filter((check: { kind: string }) => check.kind === "closing")).toHaveLength(1);
+  });
+
   it("精算の再送で旧形式の帳票を返し、帳票が見つからなければジョブIDは空になる（F-147）", async () => {
     const database = openDatabase(); const app = buildApp({ database }); apps.push(app);
     const sessionId = "legacy-check-retry";
