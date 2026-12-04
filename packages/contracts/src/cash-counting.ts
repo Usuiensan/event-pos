@@ -13,7 +13,9 @@ export function calculateCashActual(counted: CashCount[]): number {
 }
 
 export function createCashCheck(input: Omit<CashCheck, "countedYen" | "differenceYen" | "createdAt"> & { createdAt?: string }): CashCheck {
-  if (!input.sessionId || !Number.isSafeInteger(input.theoreticalYen) || input.theoreticalYen < 0) throw new Error("現金実査のセッションまたは理論有高が不正です");
+  if (!input.sessionId || !Number.isSafeInteger(input.theoreticalYen)) throw new Error("現金実査のセッションまたは理論有高が不正です");
+  // 理論現金は出金・現金返品などで負になり得る。中間点検・精算では負の理論現金を過不足として記録できる（F-158、CURRENT_SPEC「現金・営業」）。準備金登録（opening）は従来どおり負を拒否する。
+  if (input.kind === "opening" && input.theoreticalYen < 0) throw new Error("現金実査のセッションまたは理論有高が不正です");
   const countedYen = calculateCashActual(input.counted);
   const carryoverYen = input.carryoverYen ?? 0;
   if (!Number.isSafeInteger(carryoverYen) || carryoverYen < 0) throw new Error("翌日残し額が不正です");
