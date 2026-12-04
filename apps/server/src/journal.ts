@@ -35,9 +35,13 @@ export function registerJournalRoutes(app: FastifyInstance, options: Options): v
       const reference = (request.query.reference ?? "").trim().replace(/-/g, "");
       if (!reference) throw new CheckoutError(400, "REFERENCE_REQUIRED", "受付番号を入力してください");
       // 日付付きバーコード（旧14桁・現行16桁）は受付番号へ分解し、印字元の営業日も照合する。
+      // 例外返金は public_reference が R- 付きのため、日付付き検索でも R- 付きを照合する
+      //（F-160）。全部返品は元売上の番号に R- を付けるので、R- 付きの照合は元取引のない
+      // 例外返金（type='return' AND original_transaction_id IS NULL）に絞り、元売上との
+      // 取り違えを防ぐ。完全一致を優先する。
       const dated = parseDatedPublicReference(reference);
       if (dated) {
-        const datedRow = options.database.prepare("SELECT transaction_id FROM transactions WHERE event_id=? AND public_reference=? AND (business_day_id LIKE ? OR business_day_id=?) LIMIT 1").get(request.params.eventId, dated.publicReference, `${request.params.eventId}:${dated.businessDate}:%`, dated.businessDate) as { transaction_id: string } | undefined;
+        const datedRow = options.database.prepare("SELECT transaction_id FROM transactions WHERE event_id=? AND (public_reference=? OR (public_reference='R-' || ? AND type='return' AND original_transaction_id IS NULL)) AND (business_day_id LIKE ? OR business_day_id=?) ORDER BY CASE WHEN public_reference=? THEN 0 ELSE 1 END LIMIT 1").get(request.params.eventId, dated.publicReference, dated.publicReference, `${request.params.eventId}:${dated.businessDate}:%`, dated.businessDate, dated.publicReference) as { transaction_id: string } | undefined;
         if (!datedRow) throw new CheckoutError(404, "TRANSACTION_NOT_FOUND", "該当する取引が見つかりません");
         return { transactionId: datedRow.transaction_id };
       }
