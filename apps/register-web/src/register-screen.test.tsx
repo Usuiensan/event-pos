@@ -483,3 +483,44 @@ it.each([
     await app.close();
   }
 });
+
+it("営業終了後の精算完了画面は、認証失効を返す定期取得でもサインオン画面へ切り替わらない（F-162）", async () => {
+  const { app, actor, catalog, businessSession, cashSession, appNode } = await setup("002");
+  const settled = { ...cashSession, state: "closed" };
+  const closedBusiness = { ...businessSession, state: "closed" };
+  let closed = false;
+  const unauthorized = () => Response.json({ error: { code: "AUTHENTICATION_REQUIRED", message: "認証が必要です" } }, { status: 401 });
+  const intervals = vi.spyOn(window, "setInterval");
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/close")) { closed = true; return Response.json(closedBusiness); }
+    if (closed) return unauthorized();
+    if (url.startsWith("/api/v1/business-sessions/current?")) return Response.json({ session: businessSession });
+    if (url.includes("/register-state?")) return Response.json({ business: businessSession, cashSession: settled });
+    throw new Error(`Unexpected request: ${url}`);
+  }));
+
+  try {
+    const screen = () => renderApp(appNode);
+    const containsText = (text: string) => allElements(screen()).some(({ props }) => Children.toArray(props.children as ReactNode).join("") === text);
+    const completedText = "精算が全レジで終了しました。お疲れ様でした。気をつけてお帰りください";
+    renderApp(appNode, baseSeeds(actor, catalog, businessSession, settled));
+    hooks.effects.find(({ deps }) => deps?.[0] === actor && deps[1] === catalog.eventId)!.run();
+    const [poll] = intervals.mock.calls[0]!;
+    const closeButton = () => findButton(screen(), "営業を終了する")!.props;
+    await vi.waitFor(() => expect(closeButton().disabled).toBe(false));
+
+    (closeButton().onClick as () => void)();
+    await vi.waitFor(() => expect(containsText(completedText)).toBe(true));
+
+    // 営業終了でサーバー側の認証セッションは失効するため、次の定期取得は401になる。
+    // それでも完了画面は残り、サインオンモーダルは出ないこと。
+    (poll as () => void)();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(containsText(completedText)).toBe(true);
+    expect(containsText("サインオン（責任者入力）")).toBe(false);
+  } finally {
+    intervals.mockRestore();
+    vi.unstubAllGlobals();
+    await app.close();
+  }
+});

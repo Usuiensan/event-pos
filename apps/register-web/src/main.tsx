@@ -207,6 +207,10 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const [salesFlashBusy, setSalesFlashBusy] = useState(false);
   const [salesFlashMessage, setSalesFlashMessage] = useState("");
   const businessCloseRequestRef = useRef<symbol | null>(null);
+  // 営業終了が確定した端末では精算完了画面が終端表示になる。サーバーは営業終了時に
+  // 認証セッションを失効させるため、その後の状態取得は401になるが、完了画面を
+  // サインオン画面へ切り替える理由にはならない（F-162）。
+  const businessClosedRef = useRef(false);
   const lifecycleBusy = lifecycleLoading || businessCloseStatus === "pending";
   const showOperationError = (message: string) => { if (role === "staff") playOperationSound("error", audioSettings.errorVolume); setErrorModal({ kind: "operation", message }); };
   const showSystemError = (message: string, error?: unknown) => { if (role === "staff") playOperationSound("error", audioSettings.errorVolume); const report = createSystemErrorReport(message, error); setErrorModal(toPosSystemError(report, message)); void checkoutApi.saveErrorReport(report.errorId, report.content).catch(() => undefined); };
@@ -287,7 +291,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const refreshLifecycle = async () => {
     if (!authActor) return;
     const current = await checkoutApi.getCurrentBusinessSession(catalog.eventId);
-    if (!current.session) { setBusinessSession(null); setRegisterState(null); return; }
+    if (!current.session) { if (!businessClosedRef.current) { setBusinessSession(null); setRegisterState(null); } return; }
     const snapshot = await checkoutApi.getRegisterState(current.session.businessSessionId, registerId);
     setBusinessSession(snapshot.business);
     setRegisterState(snapshot.cashSession);
@@ -310,6 +314,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     void checkoutApi.closeBusinessSession(businessSessionId, terminalId)
       .then((session) => {
         if (businessCloseRequestRef.current !== request) return;
+        businessClosedRef.current = session.state === "closed";
         setBusinessSession((current) => current?.businessSessionId === businessSessionId ? session : current);
         setBusinessCloseStatus(null);
       })
@@ -517,12 +522,13 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   }, [authActor, role]);
   useEffect(() => {
     if (role !== "staff" || !authActor) return;
+    if (businessSession?.state === "closed") return; // 営業終了後は精算完了画面が終端表示のため、状態取得を止める（F-162）
     let stopped = false;
-    const refresh = () => { setLifecycleLoading(true); void refreshLifecycle().then(() => { if (!stopped) { setLifecycleError(""); setServerOnline(true); } }).catch((error) => { if (stopped) return; setLifecycleError(errorMessage(error)); setServerOnline(false); if (error instanceof CheckoutApiError && error.status === 401) { setAuthActor(null); setBusinessSession(null); setRegisterState(null); setShowSignIn(true); } }).finally(() => { if (!stopped) setLifecycleLoading(false); }); };
+    const refresh = () => { setLifecycleLoading(true); void refreshLifecycle().then(() => { if (!stopped) { setLifecycleError(""); setServerOnline(true); } }).catch((error) => { if (stopped) return; if (error instanceof CheckoutApiError && error.status === 401 && (businessClosedRef.current || businessCloseRequestRef.current)) return; setLifecycleError(errorMessage(error)); setServerOnline(false); if (error instanceof CheckoutApiError && error.status === 401) { setAuthActor(null); setBusinessSession(null); setRegisterState(null); setShowSignIn(true); } }).finally(() => { if (!stopped) setLifecycleLoading(false); }); };
     lifecycleRefreshRef.current = refresh;
     refresh(); const timer = window.setInterval(refresh, 2_000);
     return () => { stopped = true; lifecycleRefreshRef.current = () => undefined; window.clearInterval(timer); };
-  }, [authActor, catalog.eventId, registerId, role]);
+  }, [authActor, catalog.eventId, registerId, role, businessSession?.state]);
   useLayoutEffect(() => {
     setBusinessCloseStatus(null);
     return () => { businessCloseRequestRef.current = null; };
@@ -959,7 +965,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
      void runDraftMutation(operation).then((next) => { if (!next) return; setLastAddedShortcut(null); const line = [...next.lines].reverse().find((candidate) => candidate.status === "active"); if (line) highlightLine(line.productCode, "active", "add"); if (addedTotal > 0) { playOperationSound("register", audioSettings.tapVolume); speakProductPrice(routedSpeech, formatJapaneseYenSpeech(addedTotal)); } });
   };
   const setQuantity = (lineIndex: number) => { if (checkoutLocked || draftRef.current?.state === "completed") return showOperationError("この取引は会計済みです。数量は変更できません。"); const line = cart[lineIndex]; if (!line?.lineId) return; setQuantityInput(String(line.quantity)); setQuantityEditLine(line); };
-  const signOut = () => { if (activeCart.length > 0) return showOperationError("登録中の商品があるため責任者を解除できません。登録を完了または中止してください。"); void checkoutApi.signOut().catch(() => undefined).finally(() => { setShowBusinessMenu(false); setResponsibleNumber(""); setSignedInResponsibleNumber("---"); setSignedInUser("---"); setAuthActor(null); setBusinessSession(null); setRegisterState(null); setShowSignIn(true); }); };
+  const signOut = () => { if (activeCart.length > 0) return showOperationError("登録中の商品があるため責任者を解除できません。登録を完了または中止してください。"); void checkoutApi.signOut().catch(() => undefined).finally(() => { businessClosedRef.current = false; setShowBusinessMenu(false); setResponsibleNumber(""); setSignedInResponsibleNumber("---"); setSignedInUser("---"); setAuthActor(null); setBusinessSession(null); setRegisterState(null); setShowSignIn(true); }); };
   const signIn = () => {
     const normalized = normalizeResponsibleNumber(responsibleNumber);
     if (!normalized) return showOperationError("責任者番号を入力してください。");
