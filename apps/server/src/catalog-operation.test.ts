@@ -93,6 +93,24 @@ describe("営業中の商品追加・未販売商品操作API", () => {
     expect(db.prepare("SELECT sale_state FROM event_products WHERE event_id=? AND product_code='DAY-001'").get(eventId)).toEqual({ sale_state: "on_sale" });
   });
 
+  it("会計全体を中止した後は未販売品の訂正・取消ができる（F-155）", async () => {
+    const { app, catalog } = await fixture();
+    const added = await app.inject({ method: "POST", url: "/api/v1/events/demo-event-large/products", payload: { product: { productCode: "DAY-155", name: "中止後訂正商品", priceInclTax: 100, taxCategory: "inclusive_10", ageCheck: "none", tabId: catalog.productTabs[0].id, inventory: { openingQuantity: 2 } } } });
+    expect(added.statusCode).toBe(201);
+    const draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId: "demo-event-large", businessDate: "2026-12-01", staffId: "test-operator", terminalId: "register-1" } })).json();
+    const lined = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "DAY-155" } });
+    expect(lined.statusCode).toBe(201);
+    expect((await app.inject({ method: "PATCH", url: "/api/v1/events/demo-event-large/products/DAY-155", payload: { product: { name: "訂正", priceInclTax: 110, taxCategory: "inclusive_10", ageCheck: "none", tabId: catalog.productTabs[0].id, inventory: { openingQuantity: 2 } } } })).statusCode).toBe(409);
+    const canceled = await app.inject({ method: "DELETE", url: `/api/v1/sale-drafts/${draft.draftId}`, headers: { "if-match": String(lined.json().version) } });
+    expect(canceled.statusCode).toBe(200);
+    expect(canceled.json().state).toBe("canceled");
+    expect((await app.inject("/api/v1/events/demo-event-large/products/added-in-session")).json().products).toEqual([{ productCode: "DAY-155", editable: true }]);
+    const corrected = await app.inject({ method: "PATCH", url: "/api/v1/events/demo-event-large/products/DAY-155", payload: { product: { name: "訂正後", priceInclTax: 120, taxCategory: "inclusive_10", ageCheck: "none", tabId: catalog.productTabs[0].id, inventory: { openingQuantity: 2 } } } });
+    expect(corrected.statusCode).toBe(200);
+    const removed = await app.inject({ method: "DELETE", url: "/api/v1/events/demo-event-large/products/DAY-155" });
+    expect(removed.statusCode).toBe(200);
+  });
+
   it("取消済み明細だけの商品を販売停止にし、同じコードの再追加で商品IDと在庫移動を引き継ぐ", async () => {
     const { app, db, catalog, configDirectory } = await fixture();
     const added = await addProduct(app, catalog, 3);

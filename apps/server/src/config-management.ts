@@ -55,7 +55,7 @@ function addedProductForSession(db: PosDatabase, eventId: string, productCode: s
 
 function hasUnsoldState(db: PosDatabase, eventId: string, productCode: string): boolean {
   const sold = db.prepare("SELECT 1 FROM transaction_lines l JOIN transactions t ON t.transaction_id=l.transaction_id JOIN cash_sessions c ON c.session_id=t.session_id WHERE c.event_id=? AND l.product_code=? LIMIT 1").get(eventId, productCode);
-  const draft = db.prepare("SELECT 1 FROM sale_draft_lines l JOIN sale_drafts d ON d.draft_id=l.draft_id JOIN event_products p ON p.product_id=l.product_id WHERE d.event_id=? AND p.product_code=? AND l.status='active' LIMIT 1").get(eventId, productCode);
+  const draft = db.prepare("SELECT 1 FROM sale_draft_lines l JOIN sale_drafts d ON d.draft_id=l.draft_id JOIN event_products p ON p.product_id=l.product_id WHERE d.event_id=? AND p.product_code=? AND l.status='active' AND d.state IN ('editing','payment','finalizing','parked') LIMIT 1").get(eventId, productCode);
   const hold = db.prepare("SELECT 1 FROM hold_lines l JOIN holds h ON h.hold_id=l.hold_id JOIN event_products p ON p.product_id=l.product_id WHERE h.event_id=? AND p.product_code=? AND h.state IN ('active','carried','claimed') LIMIT 1").get(eventId, productCode);
   return !sold && !draft && !hold;
 }
