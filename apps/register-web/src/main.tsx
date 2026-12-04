@@ -247,8 +247,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   };
   const productForLine = ({ productCode, name, priceInclTax, taxRate, taxCategory }: Pick<ProductDefinition, "productCode" | "name" | "priceInclTax" | "taxRate" | "taxCategory">, completed = false): ProductDefinition => {
     const product = catalog.products.find((candidate) => candidate.productCode === productCode);
-    if (product && !completed) return product;
-    return { ...product, productCode, name, priceInclTax, taxRate, taxCategory, saleState: product?.saleState ?? "on_sale" };
+    return { ...product, productCode, name: completed ? name : product?.name ?? name, priceInclTax, taxRate, taxCategory, saleState: product?.saleState ?? "on_sale" };
   };
   const draftMatchesRegister = (draft: CheckoutDraft) => draft.registerId === registerId && draft.eventId === catalog.eventId
     && registerState?.state === "open" && draftMatchesBusiness(draft, businessSession);
