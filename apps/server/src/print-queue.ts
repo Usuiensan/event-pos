@@ -39,11 +39,15 @@ function updateAttempt(db: PosDatabase, jobId: string, attemptNo: number, values
 }
 
 export function recoverInterruptedPrintAttempts(db: PosDatabase, now = new Date().toISOString()): void {
-  const rows = db.prepare(`SELECT o.operation_id,o.payload_ref,a.attempt_no,a.phase FROM printer_operations o LEFT JOIN print_attempts a ON a.job_id=o.payload_ref AND a.attempt_no=(SELECT MAX(x.attempt_no) FROM print_attempts x WHERE x.job_id=o.payload_ref) WHERE o.state='sending'`).all() as Array<Record<string, unknown>>;
   transaction(db, () => {
+    const rows = db.prepare(`SELECT o.operation_id,o.payload_ref,a.attempt_no,a.phase,a.result FROM printer_operations o LEFT JOIN print_attempts a ON a.job_id=o.payload_ref AND a.attempt_no=(SELECT MAX(x.attempt_no) FROM print_attempts x WHERE x.job_id=o.payload_ref) WHERE o.state='sending'`).all() as Array<Record<string, unknown>>;
     for (const row of rows) {
       const safe = row.phase === "prepared" || row.phase === null;
-      if (safe) {
+      if (row.result === "transport_accepted") {
+        updateAttempt(db, String(row.payload_ref), Number(row.attempt_no), { endedAt: now });
+        db.prepare("UPDATE printer_operations SET state='completed',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE operation_id=?").run(now, String(row.operation_id));
+        db.prepare("UPDATE print_jobs SET state='completed',delivery_certainty='accepted',completion_evidence='transport_accepted',updated_at=?,error_message=NULL WHERE job_id=?").run(now, String(row.payload_ref));
+      } else if (safe) {
         db.prepare("UPDATE printer_operations SET state='pending',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE operation_id=?").run(now, String(row.operation_id));
         db.prepare("UPDATE print_jobs SET state='pending',delivery_certainty='not_sent',updated_at=?,error_message=NULL WHERE job_id=?").run(now, String(row.payload_ref));
         if (row.attempt_no) updateAttempt(db, String(row.payload_ref), Number(row.attempt_no), { endedAt: now, result: "recovered_before_dispatch" });

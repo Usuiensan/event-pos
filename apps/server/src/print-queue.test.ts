@@ -4,9 +4,11 @@ import { bytesSha256 } from "@event-pos/escpos";
 import type { PrinterDispatchFailure, PrinterDispatchResult, PrintJob } from "@event-pos/contracts";
 import { buildPrinterHost } from "@event-pos/printer-host/app";
 import { FakeTransport, TransportSendError } from "@event-pos/printer-host/transport";
+import { buildApp } from "./app.js";
 import { createPrintJob, getPrintJob, openDatabase, type PosDatabase } from "./db.js";
 import { getPrintQueueStatus, PersistentPrintQueue, PrinterHostFailure } from "./print-queue.js";
 import { registerPrintingRoutes } from "./printing-routes.js";
+import { openRegisterForTest } from "./test-support.js";
 
 const databases: PosDatabase[] = [];
 const queues: PersistentPrintQueue[] = [];
@@ -157,19 +159,25 @@ describe("persistent print queue", () => {
   });
 
   it("short write・timeout・host crashはunknownとして失敗し、自動再送しない", async () => {
-    for (const [jobId, thrown] of [
-      ["short", failure({ code: "SHORT_WRITE", acceptedBytes: 3, notSentProven: false })],
-      ["offline-unknown", failure({ code: "PRINTER_OFFLINE", notSentProven: false, deviceFault: true })],
-      ["timeout", failure({ code: "TIMEOUT", acceptedBytes: 0, notSentProven: false })],
-      ["crash", new Error("connection reset")],
+    for (const [jobId, thrown, acceptedBytes, errorCode] of [
+      ["short", failure({ code: "SHORT_WRITE", acceptedBytes: 3, notSentProven: false }), 3, "SHORT_WRITE"],
+      ["offline-unknown", failure({ code: "PRINTER_OFFLINE", notSentProven: false, deviceFault: true }), 0, "PRINTER_OFFLINE"],
+      ["timeout", failure({ code: "TIMEOUT", acceptedBytes: 0, notSentProven: false }), 0, "TIMEOUT"],
+      ["crash", new Error("connection reset"), 0, "PRINTER_HOST_RESULT_UNKNOWN"],
     ] as const) {
       const db = database(); enqueueRaw(db, jobId);
       let calls = 0;
-      const queue = new PersistentPrintQueue(db, { accept: async () => { calls += 1; throw thrown; } }); queues.push(queue);
+      const host = { accept: async () => { calls += 1; throw thrown; } };
+      const queue = new PersistentPrintQueue(db, host); queues.push(queue);
       expect(await queue.runOnce()).toBe("processed");
       expect(await queue.runOnce()).toBe("idle");
+      await queue.stop();
+      const restarted = new PersistentPrintQueue(db, host); queues.push(restarted);
+      expect(await restarted.runOnce()).toBe("idle");
       expect(calls).toBe(1);
       expect(getPrintJob(db, jobId)).toMatchObject({ state: "failed", deliveryCertainty: "unknown" });
+      expect(db.prepare("SELECT result,accepted_bytes,error_code FROM print_attempts WHERE job_id=?").get(jobId))
+        .toEqual({ result: "unknown", accepted_bytes: acceptedBytes, error_code: errorCode });
     }
   });
 
@@ -422,16 +430,88 @@ describe("persistent print queue", () => {
     expect(db.prepare("SELECT state FROM printer_operations WHERE payload_ref='later'").get()).toEqual({ state: "pending" });
   });
 
-  it("prepared中断はpendingに戻し、dispatch_started中断はunknownで固定する", async () => {
-    for (const [phase, expected] of [["prepared", { state: "pending", certainty: "not_sent", result: "recovered_before_dispatch" }], ["dispatch_started", { state: "failed", certainty: "unknown", result: "unknown" }]] as const) {
-      const db = database(); const job = enqueueRaw(db, `job-${phase}`); const now = "2026-08-02T00:00:00.000Z";
+  it("prepared中断は未送信に戻し、受理結果の記録がないdispatch_started中断はunknownにする", async () => {
+    const pending = { state: "pending", certainty: "not_sent", result: "recovered_before_dispatch" };
+    const unknown = { state: "failed", certainty: "unknown", result: "unknown" };
+    for (const [phase, recordedFullLength, expected] of [
+      ["prepared", false, pending],
+      ["dispatch_started", false, unknown],
+      ["dispatch_started", true, unknown],
+    ] as const) {
+      const db = database(); const job = enqueueRaw(db, "interrupted"); const now = "2026-08-02T00:00:00.000Z";
       db.prepare("UPDATE printer_operations SET state='sending',attempt_count=1 WHERE payload_ref=?").run(job.jobId);
       db.prepare("UPDATE print_jobs SET state='sending' WHERE job_id=?").run(job.jobId);
-      db.prepare("INSERT INTO print_attempts (attempt_id,job_id,attempt_no,phase,started_at,compiler_bytes_sha256) VALUES (?,?,?,?,?,?)").run(`attempt-${phase}`, job.jobId, 1, phase, now, job.bytesSha256!);
+      const acceptedBytes = recordedFullLength ? job.expectedBytesLength! : null;
+      db.prepare("INSERT INTO print_attempts (attempt_id,job_id,attempt_no,phase,started_at,compiler_bytes_sha256,accepted_bytes) VALUES (?,?,?,?,?,?,?)")
+        .run("attempt-interrupted", job.jobId, 1, phase, now, job.bytesSha256!, acceptedBytes);
       const queue = new PersistentPrintQueue(db, { accept: async (value) => accepted(value) }, () => new Date(now)); queues.push(queue);
       expect(getPrintJob(db, job.jobId)).toMatchObject({ state: expected.state, deliveryCertainty: expected.certainty });
-      expect(db.prepare("SELECT result FROM print_attempts WHERE job_id=?").get(job.jobId)).toEqual({ result: expected.result });
+      expect(db.prepare("SELECT result,accepted_bytes FROM print_attempts WHERE job_id=?").get(job.jobId))
+        .toEqual({ result: expected.result, accepted_bytes: acceptedBytes });
     }
+  });
+
+  it("完了保存に失敗しても再起動後のジャーナルは受理済みになり、後続だけを送る（F-154）", async ({ onTestFinished }) => {
+    const db = openDatabase();
+    const app = buildApp({ database: db });
+    onTestFinished(() => app.close());
+    const eventId = "print-restart-test";
+    const businessDate = "2026-12-04";
+    const registerId = "register-1";
+    const productCode = "00000001";
+    const catalog = await app.inject({
+      method: "PUT", url: `/api/v1/events/${eventId}/catalog`,
+      payload: {
+        eventId, quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }],
+        products: [{ productCode, name: "試験商品", priceInclTax: 110, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" }],
+      },
+    });
+    expect(catalog.statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, registerId);
+    const draft = await app.inject({ method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`, payload: { eventId, businessDate, staffId: "001", terminalId: registerId } });
+    const draftUrl = `/api/v1/sale-drafts/${draft.json().draftId}`;
+    const lined = await app.inject({ method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": String(draft.json().version) }, payload: { productCode } });
+    const paid = await app.inject({ method: "POST", url: `${draftUrl}/payments`, headers: { "if-match": String(lined.json().version) }, payload: { kind: "cash", tenderedYen: 110 } });
+    const finalized = await app.inject({ method: "POST", url: `${draftUrl}/finalize`, headers: { "idempotency-key": "print-restart-sale" }, payload: { version: paid.json().version } });
+    expect(finalized.statusCode).toBe(201);
+    const { printJobId, transactionId } = finalized.json<{ printJobId: string; transactionId: string }>();
+    enqueueRaw(db, "tail");
+
+    db.exec(`CREATE TRIGGER fail_receipt_completion BEFORE UPDATE OF state ON print_jobs
+      WHEN NEW.document_type='receipt' AND NEW.state='completed'
+      BEGIN SELECT RAISE(ABORT, '試験用の完了保存失敗'); END`);
+    const accept = vi.fn(async (job: PrintJob): Promise<PrinterDispatchResult> => ({
+      ...accepted(job), completionEvidence: "device_postcheck_ok", transportEvidence: { adapter: "test" },
+    }));
+    const queue = new PersistentPrintQueue(db, { accept }); queues.push(queue);
+    queue.trigger();
+    await queue.waitForIdle();
+    expect(queue.getStatus()).toMatchObject({ blockReason: "result_save_pending", jobId: printJobId });
+    expect(accept.mock.calls.filter(([job]) => job.jobId === printJobId)).toHaveLength(1);
+    const readAttempt = () => db.prepare("SELECT phase,result,accepted_bytes,ended_at,error_code,transport_evidence_json FROM print_attempts WHERE job_id=?").get(printJobId);
+    const before = readAttempt();
+    expect(before).toEqual({
+      phase: "transport_accepted", result: "transport_accepted",
+      accepted_bytes: getPrintJob(db, printJobId)?.expectedBytesLength, ended_at: null, error_code: null,
+      transport_evidence_json: '{"adapter":"test"}',
+    });
+    await queue.stop();
+    db.exec("DROP TRIGGER fail_receipt_completion");
+
+    const acceptAfterRestart = vi.fn(async (job: PrintJob) => accepted(job));
+    const restarted = new PersistentPrintQueue(db, { accept: acceptAfterRestart }); queues.push(restarted);
+    expect(readAttempt()).toEqual({ ...before, ended_at: expect.any(String) });
+    expect(getPrintJob(db, printJobId)).toMatchObject({ completionEvidence: "transport_accepted" });
+    expect(db.prepare("SELECT state FROM printer_operations WHERE payload_ref=?").get(printJobId)).toEqual({ state: "completed" });
+    const journal = await app.inject({ method: "GET", url: `/api/v1/transactions/${transactionId}/journal` });
+    expect(journal.statusCode).toBe(200);
+    expect(journal.json().printJobs).toContainEqual(expect.objectContaining({
+      jobId: printJobId, state: "completed", deliveryCertainty: "accepted", errorMessage: null,
+    }));
+    expect(await restarted.runOnce()).toBe("processed");
+    expect(await restarted.runOnce()).toBe("idle");
+    expect(acceptAfterRestart.mock.calls.map(([job]) => job.jobId)).toEqual(["tail"]);
+    expect(getPrintJob(db, "tail")).toMatchObject({ state: "completed", deliveryCertainty: "accepted" });
   });
 
   it("状態不明（STATUS_UNKNOWN）はキューを止めず、状態が読めるようになれば自動で送る（F-057）", async () => {
