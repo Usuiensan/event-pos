@@ -49,6 +49,20 @@ describe("REST状態の巻き戻り防止", () => {
     expect(shouldApplyDraft(displayed, { ...incoming, updatedAt: displayed.updatedAt })).toBe(true);
   });
 
+  it("完了表示中でも確定時刻以降の別会計の保留・中止はサーバーの最新状態として適用する（F-156）", () => {
+    const displayed = { draftId: "first-sale", state: "completed", version: 8, createdAt: "2026-08-02T00:02:00.000Z", updatedAt: "2026-08-02T00:03:00.000Z" } as CheckoutDraft;
+    const parked = { draftId: "second-sale", state: "parked", version: 3, createdAt: "2026-08-02T00:04:00.000Z", updatedAt: "2026-08-02T00:05:00.000Z" } as CheckoutDraft;
+    const canceled = { ...parked, state: "canceled" } as CheckoutDraft;
+
+    expect(shouldApplyDraft(displayed, parked)).toBe(true);
+    expect(shouldApplyDraft(displayed, canceled)).toBe(true);
+    // 同等時刻はサーバー側の選択順（保留・中止優先）に従う。
+    expect(shouldApplyDraft(displayed, { ...parked, updatedAt: displayed.updatedAt })).toBe(true);
+    // 確定より古い別会計は遅れて届いた応答として捨てる。
+    expect(shouldApplyDraft(displayed, { ...parked, updatedAt: "2026-08-02T00:02:30.000Z" })).toBe(false);
+    expect(shouldApplyDraft(displayed, { ...canceled, updatedAt: "2026-08-02T00:02:30.000Z" })).toBe(false);
+  });
+
   it("会計完了後に届いた同じ下書きの支払中応答を拒否する", () => {
     const payment = { draftId: "recalled", state: "payment", version: 6, createdAt: "2026-08-02T00:00:00.000Z" } as CheckoutDraft;
     const completed = { ...payment, state: "completed", version: 7 } as const;
