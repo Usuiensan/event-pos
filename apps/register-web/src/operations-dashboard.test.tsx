@@ -46,6 +46,32 @@ it("同じ現金箱の2回目の準備金を確定すると、その行の開局
   expect(opened).toContain(row("済", "済", "済") + row("済", "未", "未"));
 });
 
+it("受取中の取り置きは不足があれば「過剰予約」、印刷注意と重なっても不足を優先する（F-157）", () => {
+  const createdAt = "2026-08-03T01:00:00Z";
+  const storage = { state: "unknown" as const, path: null, freeBytes: null, totalBytes: null, reason: null };
+  const entry = { holdId: "hold-1", publicReferenceDisplay: "01000-00001", state: "claimed", businessSessionId: null, createdAt, printAttention: 1, shortage: 1 };
+  const data: Omit<OperationsDashboardDto, "cash"> = {
+    observedAt: createdAt,
+    database: { state: "ready", reason: null },
+    printerHost: { connected: null, observation: { observedAt: createdAt } },
+    printJobs: { pending: 0, failed: 0, unknown: 0, lastSuccessfulAt: null },
+    storage: { database: storage, artifacts: storage },
+    lastBackup: null,
+    holds: { closingBlockers: [entry], confirmationRequired: [entry] },
+    registers: [],
+  };
+  vi.mocked(useState).mockReturnValueOnce([{
+    ...data,
+    cash: { sessions: [], checks: [] },
+  }, vi.fn()]);
+  const html = renderToStaticMarkup(<OperationsDashboard
+    eventId="event" businessDate="2026-08-03" actorId="002" onClose={vi.fn()}
+    backupArtifacts={[]} backupArtifactsLoading={false} backupArtifactsError="" onRegenerateBackupArtifact={vi.fn()}
+  />);
+  expect(html).toContain("過剰予約");
+  expect(html).not.toContain("票の印刷失敗・結果不明");
+});
+
 it("開局取消で閉じた現金セッションは精算「未」、精算済みは「済」、再開後は「未」と表示する（F-128）", () => {
   const cashboxId = "register-1";
   const createdAt = "2026-08-03T01:00:00Z";
