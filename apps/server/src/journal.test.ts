@@ -34,6 +34,39 @@ describe("ジャーナル参照", () => {
     expect(wrongDate.statusCode).toBe(404);
   });
 
+  it("例外返金の日付付きバーコードでも検索でき、全部返品と元売上を取り違えない（F-160）", async () => {
+    const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
+    const eventId = "event-j"; const businessDate = "2026-12-05";
+    const catalog = { eventId, products: [{ productCode: "00000001", name: "試験商品", priceInclTax: 110, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 10 } }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog })).statusCode).toBe(200);
+    const sessionId = await openRegisterForTest(app, eventId, businessDate, "register-1");
+    const refund = await app.inject({ method: "POST", url: "/api/v1/refunds/manual", headers: { "idempotency-key": "journal-refund-dated-1" }, payload: { eventId, cashSessionId: sessionId, terminalId: "register-1", description: "返金確認用", amountYen: 110, paymentKind: "cash" } });
+    expect(refund.statusCode).toBe(201);
+    const refundTx = refund.json().transactionId as string;
+    const refundRow = db.prepare("SELECT public_reference FROM transactions WHERE transaction_id=?").get(refundTx) as { public_reference: string };
+    const refundRaw = refundRow.public_reference.replace(/^R-/, "");
+    const refundBarcode = `261205${refundRaw}`;
+    expect((await app.inject({ method: "GET", url: `/api/v1/events/${eventId}/journal/lookup?reference=${refundBarcode}` })).json()).toEqual({ transactionId: refundTx });
+    expect((await app.inject({ method: "GET", url: `/api/v1/events/${eventId}/journal/lookup?reference=${refundRaw}` })).json()).toEqual({ transactionId: refundTx });
+    const wrongDate = await app.inject({ method: "GET", url: `/api/v1/events/${eventId}/journal/lookup?reference=261204${refundRaw}` });
+    expect(wrongDate.statusCode).toBe(404);
+    // 売上と同日の全部返品：売上の日付付きバーコードは元売上を返す（返品の R- 付き行を拾わない）。
+    let draft = (await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId, staffId: "001", terminalId: "register-1", businessDate } })).json();
+    const line = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/lines`, headers: { "if-match": String(draft.version) }, payload: { productCode: "00000001" } });
+    expect(line.statusCode).toBe(201); draft = line.json();
+    const payment = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/payments`, headers: { "if-match": String(draft.version) }, payload: { kind: "cash", tenderedYen: 110 } });
+    expect(payment.statusCode).toBe(201);
+    const sale = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/finalize`, headers: { "idempotency-key": "journal-refund-dated-sale" }, payload: { version: payment.json().version } });
+    expect(sale.statusCode).toBe(201);
+    const saleTx = sale.json().transactionId as string;
+    const saleRow = db.prepare("SELECT public_reference FROM transactions WHERE transaction_id=?").get(saleTx) as { public_reference: string };
+    const saleBarcode = `261205${saleRow.public_reference}`;
+    expect((await app.inject({ method: "GET", url: `/api/v1/events/${eventId}/journal/lookup?reference=${saleBarcode}` })).json()).toEqual({ transactionId: saleTx });
+    const returned = await app.inject({ method: "POST", url: `/api/v1/transactions/${saleTx}/full-return`, headers: { "idempotency-key": "journal-refund-dated-return" }, payload: { cashSessionId: sessionId, terminalId: "register-1", reason: "商品不良" } });
+    expect(returned.statusCode).toBe(201);
+    expect((await app.inject({ method: "GET", url: `/api/v1/events/${eventId}/journal/lookup?reference=${saleBarcode}` })).json()).toEqual({ transactionId: saleTx });
+  });
+
   it("例外返金が営業日指定のジャーナル一覧に出る（新規分は営業日ID形式、修正前の日付のみ分も拾う）", async () => {
     const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
     const installed = await app.inject({ method: "PUT", url: "/api/v1/events/event-j/catalog", payload: { eventId: "event-j", quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "試験管理者", role: "admin" }], products: [] } });
