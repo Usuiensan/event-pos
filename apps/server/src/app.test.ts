@@ -88,6 +88,33 @@ describe("server foundation", () => {
     }
   });
 
+  it("理論現金が負になっても保存済み中間点検の同一キー再試行は記録済みの結果を返す（F-158）", async () => {
+    const database = openDatabase(); const app = buildApp({ database }); apps.push(app);
+    const sessionId = "negative-cash-retry";
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId, eventId: "event-ui", businessDate: "2026-08-03" } })).statusCode).toBe(201);
+    const opening = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/opening`, headers: { "idempotency-key": "opening-zero" }, payload: { counted: [] } });
+    expect(opening.statusCode).toBe(201);
+    const interimRequest = { method: "POST" as const, url: `/api/v1/cash-sessions/${sessionId}/checks/interim`, headers: { "idempotency-key": "same-interim-check" }, payload: { counted: [] } };
+    const saved = await app.inject(interimRequest);
+    expect(saved.statusCode).toBe(201);
+    expect(saved.json()).toMatchObject({ theoreticalYen: 0, countedYen: 0, differenceYen: 0 });
+    expect(saved.json().printJobId).toBeTruthy();
+    const movement = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/movements`, payload: { type: "pay_out", amountYen: 100, reason: "両替用の出金", idempotencyKey: "negative-balance-payout", actorId: "001", terminalId: "register-1" } });
+    expect(movement.statusCode).toBe(201);
+    const current = await app.inject({ method: "GET", url: `/api/v1/cash-sessions/${sessionId}` });
+    expect(current.json().theoreticalYen).toBe(-100);
+    // 同一キー・同一内容の再試行は、現在の理論現金が負でも検証で落とさず記録済みの結果を返す。
+    const replayed = await app.inject(interimRequest);
+    expect(replayed.statusCode).toBe(201);
+    expect(replayed.json()).toMatchObject({ theoreticalYen: 0, countedYen: 0, differenceYen: 0, printJobId: saved.json().printJobId, backupArtifact: { artifactId: saved.json().backupArtifact.artifactId } });
+    expect(database.prepare("SELECT COUNT(*) AS count FROM cash_checks WHERE kind='interim'").get()).toEqual({ count: 1 });
+    expect(database.prepare("SELECT COUNT(*) AS count FROM print_jobs WHERE document_type='cash-check' AND kind='interim'").get()).toEqual({ count: 1 });
+    // 内容を変えた同一キーの再試行は 400 のまま。
+    const mismatch = await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${sessionId}/checks/interim`, headers: { "idempotency-key": "same-interim-check" }, payload: { counted: [{ denomination: 100, quantity: 1 }] } });
+    expect(mismatch.statusCode).toBe(400);
+    expect(mismatch.json()).toMatchObject({ error: { code: "INVALID_CASH_CHECK", message: "idempotency key payload mismatch" } });
+  });
+
   it("精算の再送で旧形式の帳票を返し、帳票が見つからなければジョブIDは空になる（F-147）", async () => {
     const database = openDatabase(); const app = buildApp({ database }); apps.push(app);
     const sessionId = "legacy-check-retry";

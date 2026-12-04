@@ -3,7 +3,7 @@ import websocket from "@fastify/websocket";
 import { mkdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { createCashSession, createPrintJob, createSalesFlashReport, findCashJournalCandidates, findCashSessionSummary, getCashSessionSummary, getCashSettlementSummary, getCatalog, getPrintJob, getTheoreticalCash, listCatalogs, reopenCashSession, saveCashCheck, saveCashMovement, saveReturnTransaction, saveSaleTransaction, saveCatalog, updatePrintJob, type PosDatabase } from "./db.js";
+import { createCashSession, createPrintJob, createSalesFlashReport, findCashJournalCandidates, findCashCheckByRequestKey, findCashSessionSummary, getCashSessionSummary, getCashSettlementSummary, getCatalog, getPrintJob, getTheoreticalCash, listCatalogs, reopenCashSession, saveCashCheck, saveCashMovement, saveReturnTransaction, saveSaleTransaction, saveCatalog, updatePrintJob, type PosDatabase } from "./db.js";
 import { createCashCheck, exportEventCatalog, importEventCatalog, isPrintJobState, parsePaymentSlipCode, type CashCheckKind, type EventCatalog, type PrintJobRequest, type PrintJobStateUpdate } from "@event-pos/contracts";
 import { bytesSha256, receiptDocumentToEscPos } from "@event-pos/escpos";
 import { registerCheckoutRoutes } from "./checkout-routes.js";
@@ -146,9 +146,15 @@ export function buildApp(options: AppOptions): FastifyInstance {
     const auth = cashAuth(options.database, request, request.params.kind === "closing" ? "manager" : "operator", options.requireAuth ?? options.requireCashAuth ?? false); if (!auth.ok) return reply.code(auth.status).send({ error: auth.error });
     if (!["opening", "interim", "closing"].includes(request.params.kind)) return reply.code(400).send({ error: "invalid_cash_check_kind" });
     try {
+      const rawKey = request.headers["idempotency-key"]; const requestKey = Array.isArray(rawKey) ? rawKey[0] : rawKey;
+      if (requestKey) {
+        // 保存済み点検の同一キー再試行は、理論現金の検証より先に記録済みの結果を返す（F-158）。
+        // CURRENT_SPEC「現金・営業」：同じ冪等キーと内容で再試行すると、サーバーは記録済みの点検結果と印刷ジョブIDを返す。
+        const replayed = findCashCheckByRequestKey(options.database, `cash-check:${requestKey}`, { sessionId: request.params.sessionId, kind: request.params.kind as CashCheckKind, counted: request.body.counted as never, ...(request.body.carryoverYen === undefined ? {} : { carryoverYen: request.body.carryoverYen }) });
+        if (replayed) { printQueue?.trigger(); backupArtifactWorker?.trigger(); return reply.code(201).send(replayed); }
+      }
       const input = { sessionId: request.params.sessionId, kind: request.params.kind as CashCheckKind, counted: request.body.counted as never, theoreticalYen: getTheoreticalCash(options.database, request.params.sessionId), ...(request.body.carryoverYen === undefined ? {} : { carryoverYen: request.body.carryoverYen }), ...(auth.actorId ? { actorId: auth.actorId } : request.body.actorId ? { actorId: request.body.actorId } : {}), ...(request.body.terminalId ? { terminalId: request.body.terminalId } : {}) };
       const check = createCashCheck(input);
-      const rawKey = request.headers["idempotency-key"]; const requestKey = Array.isArray(rawKey) ? rawKey[0] : rawKey;
       const saved = saveCashCheck(options.database, check, requestKey ? `cash-check:${requestKey}` : undefined); printQueue?.trigger(); backupArtifactWorker?.trigger();
       const cashSession = getCashSessionSummary(options.database, request.params.sessionId);
       if (cashSession) realtimeHub.notifyAll({ type: "register-state.changed", registerId: cashSession.cashboxId, businessSessionId: String((options.database.prepare("SELECT business_session_id FROM cash_sessions WHERE session_id=?").get(request.params.sessionId) as { business_session_id?: string } | undefined)?.business_session_id ?? "") });
