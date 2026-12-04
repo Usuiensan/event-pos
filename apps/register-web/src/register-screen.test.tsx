@@ -1,9 +1,10 @@
 import { Children, isValidElement, type ReactNode } from "react";
 import { expect, it, vi } from "vitest";
+import type { ProductDefinition } from "@event-pos/contracts";
 import { buildApp } from "../../server/src/app.js";
 import { openDatabase } from "../../server/src/db.js";
 import { signInForTest } from "../../server/src/test-support.js";
-import type { AuthActor, CheckoutDraft } from "./checkout-api.js";
+import { checkoutApi, type AuthActor, type CheckoutDraft } from "./checkout-api.js";
 
 const hooks = vi.hoisted(() => ({
   states: new Map<number, unknown>(),
@@ -11,7 +12,7 @@ const hooks = vi.hoisted(() => ({
   refCursor: 0,
   refs: [] as Array<{ current: unknown }>,
   layouts: [] as Array<{ run: () => void | (() => void); deps: readonly unknown[] | undefined }>,
-  effects: [] as Array<{ run: () => void; deps: readonly unknown[] | undefined }>,
+  effects: [] as Array<{ run: () => void | (() => void); deps: readonly unknown[] | undefined }>,
   root: undefined as unknown,
 }));
 
@@ -23,14 +24,16 @@ vi.mock("react-dom/client", () => ({
 
 vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(),
-  useEffect: (run: () => void, deps?: readonly unknown[]) => { hooks.effects.push({ run, deps }); },
+  useEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => { hooks.effects.push({ run, deps }); },
   useLayoutEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => { hooks.layouts.push({ run, deps }); },
   useRef: (current: unknown) => hooks.refs[hooks.refCursor++] ??= { current },
   useMemo: (calculate: () => unknown) => calculate(),
   useState: (initial: unknown) => {
     const index = hooks.cursor++;
     if (!hooks.states.has(index)) hooks.states.set(index, typeof initial === "function" ? initial() : initial);
-    return [hooks.states.get(index), (value: unknown) => hooks.states.set(index, value)];
+    return [hooks.states.get(index), (value: unknown) => {
+      hooks.states.set(index, typeof value === "function" ? value(hooks.states.get(index)) : value);
+    }];
   },
 }));
 
@@ -52,14 +55,14 @@ function findButton(screen: ReactNode, label: string) {
     element.type === "button" && Children.toArray(element.props.children as ReactNode).join("") === label);
 }
 
-async function setup(responsibleNumber: string) {
+async function setup(responsibleNumber: string, products: ProductDefinition[] = []) {
   const app = buildApp({ database: openDatabase(), requireAuth: true });
   const eventId = "dashboard-permission";
   const registerId = "register-1";
   const businessDate = "2026-12-02";
   const catalog = {
     eventId,
-    products: [],
+    products,
     quickEntries: [],
     staffMembers: [
       { responsibleNumber: "001", displayName: "一般担当者", role: "operator" },
@@ -87,7 +90,7 @@ async function setup(responsibleNumber: string) {
   await import("./main.js");
   const strictMode = hooks.root as { props: { children: { type: () => ReactNode } } };
   const appNode = strictMode.props.children.type() as { type: (props: unknown) => ReactNode; props: unknown };
-  return { app, actor, catalog, businessSession, cashSession, appNode };
+  return { app, actor, catalog, businessSession, cashSession, appNode, headers };
 }
 
 function renderApp(appNode: { type: (props: unknown) => ReactNode; props: unknown }, seeds?: Map<number, unknown>) {
@@ -106,6 +109,88 @@ function baseSeeds(actor: AuthActor, catalog: unknown, businessSession: unknown,
     ...extra,
   ]);
 }
+
+it("定期刊行物のスキャン後はレジの明細・値引きと確定後の顧客画面が会計明細に従う（F-159）", async () => {
+  const magazineCode = "491217631016501000";
+  const provisionalCode = "4901234567894";
+  const magazine = { productCode: magazineCode, name: "マスタの雑誌名", priceInclTax: 550, taxRate: 8, taxCategory: "inclusive_8", saleState: "on_sale" } satisfies ProductDefinition;
+  const ordinary = { ...magazine, productCode: "00000001", name: "通常商品", priceInclTax: 500 };
+  const { app, actor, catalog, businessSession, cashSession, appNode, headers } = await setup("002", [magazine, ordinary]);
+  const registerId = "register-1";
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const response = await app.inject({
+      url,
+      method: init?.method === "POST" ? "POST" : "GET",
+      headers: { ...Object.fromEntries(new Headers(init?.headers)), ...headers },
+      ...(typeof init?.body === "string" ? { payload: init.body } : {}),
+    });
+    return new Response(response.body, { status: response.statusCode });
+  });
+  const screen = () => renderApp(appNode);
+  const row = (view: ReactNode, code: string) => allElements(view).find(({ props }) => props["data-product-code"] === code);
+  const text = (children: unknown) => Children.toArray(children as ReactNode).join("");
+  const cells = (view: ReactNode, code: string) =>
+    allElements(row(view, code)?.props.children as ReactNode).map(({ props }) => text(props.children));
+  const click = ({ props }: { props: Record<string, unknown> }) => (props.onClick as () => void)();
+  let stopStaff: void | (() => void) = undefined;
+  let stopCustomer: void | (() => void) = undefined;
+  try {
+    const draft = await checkoutApi.createDraft(registerId, {
+      eventId: catalog.eventId, businessDate: businessSession.businessDate,
+      staffId: actor.responsibleNumber, terminalId: registerId,
+    });
+    const scanned = await checkoutApi.addPeriodicalLine(draft.draftId, draft.version, magazineCode);
+    expect(scanned.lines[0]).toMatchObject({ productCode: magazineCode, priceInclTax: 1_100, taxCategory: "exclusive_10" });
+    const withOrdinary = await checkoutApi.addLine(draft.draftId, scanned.version, ordinary.productCode);
+    const withProvisional = await checkoutApi.addUnregisteredLine(draft.draftId, withOrdinary.version, {
+      productCode: provisionalCode, priceInclTax: 300, taxRate: 10,
+    });
+
+    renderApp(appNode, baseSeeds(actor, catalog, businessSession, cashSession));
+    stopStaff = hooks.layouts.find(({ deps }) => deps?.[0] === actor && deps.includes(cashSession.session_id))!.run();
+    click(findButton(screen(), "登録明細へ")!);
+    await vi.waitFor(() => expect(row(screen(), provisionalCode)).toBeDefined());
+    expect.soft(cells(screen(), magazineCode).slice(1, 7)).toEqual(["税抜10%", magazine.name, "1", "1,100円", "-0円", "1,100円"]);
+    expect(cells(screen(), ordinary.productCode).slice(1, 5)).toEqual(["税込8%", ordinary.name, "1", "500円"]);
+    expect(cells(screen(), provisionalCode).slice(1, 5)).toEqual(["税込10%", `未登録商品 ${provisionalCode}`, "1", "300円"]);
+
+    click(row(screen(), magazineCode)!);
+    click(findButton(screen(), "値引き")!);
+    click(findButton(screen(), "金額値引き")!);
+    const priceChange = () => allElements(screen()).find(({ props }) => props.className === "price-change-modal")!.props.children as ReactNode;
+    const preview = () => text(allElements(priceChange()).find(({ type }) => type === "small")?.props.children);
+    for (const { amount, unit, disabled } of [
+      { amount: "1000", unit: "100円", disabled: false },
+      { amount: "1100", unit: "0円", disabled: false },
+      { amount: "1101", unit: "—", disabled: true },
+    ]) {
+      click(findButton(priceChange(), "C")!);
+      for (const key of amount) click(findButton(priceChange(), key)!);
+      expect.soft(preview(), `値引額 ${amount}円`).toBe(`変更後単価　${unit}`);
+      expect.soft(findButton(priceChange(), "確定")?.props.disabled, `値引額 ${amount}円`).toBe(disabled);
+    }
+
+    const paid = await checkoutApi.addPayment(draft.draftId, withProvisional.version, { kind: "cash", tenderedYen: 1_900 });
+    const finalized = await checkoutApi.finalize(draft.draftId, paid.version, "periodical-display-f159");
+    expect(finalized.totalYen).toBe(1_900);
+    const [pollStaff] = vi.mocked(window.setInterval).mock.calls[0]!;
+    (pollStaff as () => void)();
+    await vi.waitFor(() => expect(findButton(screen(), "次の取引")).toBeDefined());
+    expect(cells(screen(), magazineCode)[2]).toBe(scanned.lines[0]!.name);
+
+    vi.stubGlobal("localStorage", { getItem: () => "customer-f159" });
+    const customer = { ...appNode, props: { role: "customer", registerNumber: 1 } };
+    renderApp(customer, new Map<number, unknown>([[0, catalog], [1, "ready"]]));
+    stopCustomer = hooks.effects.find(({ deps }) => deps?.includes(catalog.products) && deps.includes("customer"))!.run();
+    await vi.waitFor(() => expect(row(renderApp(customer), magazineCode)).toBeDefined());
+    expect.soft(cells(renderApp(customer), magazineCode)[1]).toBe("税抜10%");
+  } finally {
+    stopCustomer?.();
+    stopStaff?.();
+    vi.unstubAllGlobals();
+    await app.close();
+  }
+}, 15_000);
 
 it("一般担当者の業務タブでは運用ダッシュボードが無効表示になり、取得要求は発生しない（F-137）", async () => {
   const { app, actor, catalog, businessSession, cashSession, appNode } = await setup("001");
