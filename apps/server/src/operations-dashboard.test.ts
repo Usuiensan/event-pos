@@ -320,4 +320,30 @@ describe("責任者運用ダッシュボード", () => {
     expect(entry.printAttention).toBe(1);
     expect(entry.shortage).toBe(0);
   });
+
+  it("下書きのない開局済みレジが切断後も端末一覧に残る（F-161）", async () => {
+    const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
+    const eventId = "dashboard-disconnected-event"; const businessDate = "2026-12-05";
+    const catalog = { eventId, products: [{ productCode: "00000001", name: "試験商品", priceInclTax: 110, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } }], quickEntries: [], staffMembers: [{ responsibleNumber: "001", displayName: "管理者", role: "admin" }] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog })).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, "register-1");
+    await openRegisterForTest(app, eventId, businessDate, "register-2");
+    const started = await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", payload: { eventId, businessDate, staffId: "001", terminalId: "register-1" } });
+    expect(started.statusCode).toBe(201);
+    const headers = { "x-pos-role": "manager", "x-pos-actor-id": "001" };
+    const url = `/api/v1/operations/dashboard?eventId=${eventId}&businessDate=${businessDate}`;
+    const snapshot = async () => (await app.inject({ method: "GET", url, headers })).json();
+    const registersOf = (data: { registers: Array<{ registerId: string; connected: boolean }> }) => data.registers.map((register) => ({ registerId: register.registerId, connected: register.connected }));
+    const ws = await app.injectWS("/api/v1/events?registerId=register-2&terminalId=register-2&role=staff");
+    const before = await snapshot();
+    expect(before.cash.sessions.map((session: { cashboxId: string; state: string }) => ({ cashboxId: session.cashboxId, state: session.state }))).toEqual([{ cashboxId: "register-1", state: "open" }, { cashboxId: "register-2", state: "open" }]);
+    expect(registersOf(before)).toEqual([{ registerId: "register-1", connected: false }, { registerId: "register-2", connected: true }]);
+    ws.terminate();
+    let after = await snapshot();
+    for (let retry = 0; retry < 50 && after.registers.some((register: { registerId: string; connected: boolean }) => register.registerId === "register-2" && register.connected); retry++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      after = await snapshot();
+    }
+    expect(registersOf(after)).toEqual([{ registerId: "register-1", connected: false }, { registerId: "register-2", connected: false }]);
+  });
 });
