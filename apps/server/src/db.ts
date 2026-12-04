@@ -251,20 +251,24 @@ export function reopenCashSession(db: PosDatabase, sessionId: string, reason: st
   } catch (error) { db.exec("ROLLBACK;"); throw error; }
 }
 
+export function findCashCheckByRequestKey(db: PosDatabase, requestKey: string, expected: { sessionId: string; kind: CashCheck["kind"]; counted: CashCheck["counted"]; carryoverYen?: number }): (CashCheck & { printJobId: string; backupArtifact?: BackupArtifactRecord }) | undefined {
+  const existing = db.prepare("SELECT * FROM cash_checks WHERE request_key=?").get(requestKey) as Record<string, unknown> | undefined;
+  if (!existing) return undefined;
+  if (existing.session_id !== expected.sessionId || existing.kind !== expected.kind || existing.counted_json !== JSON.stringify(expected.counted) || Number(existing.carryover_yen) !== (expected.carryoverYen ?? 0)) throw new Error("idempotency key payload mismatch");
+  const checkId = Number(existing.id);
+  const restored: CashCheck = { sessionId: String(existing.session_id), kind: String(existing.kind) as CashCheck["kind"], counted: JSON.parse(String(existing.counted_json)) as CashCheck["counted"], theoreticalYen: Number(existing.theoretical_yen), carryoverYen: Number(existing.carryover_yen), countedYen: Number(existing.counted_yen), differenceYen: Number(existing.difference_yen), ...(existing.actor_id ? { actorId: String(existing.actor_id) } : {}), ...(existing.terminal_id ? { terminalId: String(existing.terminal_id) } : {}), createdAt: String(existing.created_at) };
+  const findPrintJob = db.prepare("SELECT job_id FROM print_jobs WHERE transaction_id=? ORDER BY created_at LIMIT 1");
+  const print = (findPrintJob.get(cashCheckReceiptTransactionId(restored, checkId))
+    ?? findPrintJob.get(`cash-check:${restored.sessionId}:${restored.kind}:${String(existing.created_at)}`)) as { job_id: string } | undefined;
+  const artifact = db.prepare("SELECT artifact_id FROM backup_artifacts WHERE source_cash_check_id=? ORDER BY requested_at LIMIT 1").get(checkId) as { artifact_id: string } | undefined;
+  const backupArtifact = artifact ? getBackupArtifact(db, artifact.artifact_id) : undefined;
+  return { ...restored, printJobId: print?.job_id ?? "", ...(backupArtifact ? { backupArtifact } : {}) };
+}
+
 export function saveCashCheck(db: PosDatabase, check: CashCheck, requestKey?: string): CashCheck & { printJobId: string; backupArtifact?: BackupArtifactRecord } {
   if (requestKey) {
-    const existing = db.prepare("SELECT * FROM cash_checks WHERE request_key=?").get(requestKey) as Record<string, unknown> | undefined;
-    if (existing) {
-      if (existing.session_id !== check.sessionId || existing.kind !== check.kind || existing.counted_json !== JSON.stringify(check.counted) || Number(existing.carryover_yen) !== (check.carryoverYen ?? 0)) throw new Error("idempotency key payload mismatch");
-      const checkId = Number(existing.id);
-      const findPrintJob = db.prepare("SELECT job_id FROM print_jobs WHERE transaction_id=? ORDER BY created_at LIMIT 1");
-      const print = (findPrintJob.get(cashCheckReceiptTransactionId(check, checkId))
-        ?? findPrintJob.get(`cash-check:${check.sessionId}:${check.kind}:${String(existing.created_at)}`)) as { job_id: string } | undefined;
-      const artifact = db.prepare("SELECT artifact_id FROM backup_artifacts WHERE source_cash_check_id=? ORDER BY requested_at LIMIT 1").get(checkId) as { artifact_id: string } | undefined;
-      const restored: CashCheck = { sessionId: String(existing.session_id), kind: String(existing.kind) as CashCheck["kind"], counted: JSON.parse(String(existing.counted_json)) as CashCheck["counted"], theoreticalYen: Number(existing.theoretical_yen), carryoverYen: Number(existing.carryover_yen), countedYen: Number(existing.counted_yen), differenceYen: Number(existing.difference_yen), ...(existing.actor_id ? { actorId: String(existing.actor_id) } : {}), ...(existing.terminal_id ? { terminalId: String(existing.terminal_id) } : {}), createdAt: String(existing.created_at) };
-      const backupArtifact = artifact ? getBackupArtifact(db, artifact.artifact_id) : undefined;
-      return { ...restored, printJobId: print?.job_id ?? "", ...(backupArtifact ? { backupArtifact } : {}) };
-    }
+    const replayed = findCashCheckByRequestKey(db, requestKey, check);
+    if (replayed) return replayed;
   }
   const session = db.prepare("SELECT event_id, business_date, cashbox_id, state, opening_yen FROM cash_sessions WHERE session_id = ?").get(check.sessionId) as { event_id: string; business_date: string; cashbox_id: string; state: string; opening_yen: number | null } | undefined;
   if (!session) throw new Error("cash session not found");
