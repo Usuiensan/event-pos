@@ -64,6 +64,28 @@ describe("receipt template and reprint routes", () => {
     expect(db.prepare("SELECT state FROM printer_operations WHERE payload_ref=?").get(job.jobId)).toEqual({ state: "pending" });
   });
 
+  it("日本語の商品コードのバーコードラベルは理由を示して拒否し、印刷ジョブを作らない（F-166）", async () => {
+    const { app, db } = makeApp();
+    const eventId = "barcode-label-japanese-event";
+    const labelCatalog = { ...catalog, eventId, products: [
+      { productCode: "BOOK-A1", name: "英字商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" },
+      { productCode: "新刊-A1", name: "日本語商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" },
+    ] };
+    expect((await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: labelCatalog })).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, "2026-08-02", "register-1");
+    const ascii = await app.inject({ method: "POST", url: "/api/v1/product-barcode-labels", headers: { "x-pos-role": "operator", "x-pos-actor-id": "staff-001" }, payload: { eventId, productCode: "BOOK-A1", quantity: 1, terminalId: "register-1" } });
+    expect(ascii.statusCode).toBe(201);
+    expect(ascii.json()).toMatchObject({ barcodeFormat: "code128" });
+    const jobsBefore = db.prepare("SELECT COUNT(*) AS count FROM print_jobs").get();
+    const operationsBefore = db.prepare("SELECT COUNT(*) AS count FROM printer_operations").get();
+    const japanese = await app.inject({ method: "POST", url: "/api/v1/product-barcode-labels", headers: { "x-pos-role": "operator", "x-pos-actor-id": "staff-001" }, payload: { eventId, productCode: "新刊-A1", quantity: 2, terminalId: "register-1" } });
+    expect(japanese.statusCode).toBe(422);
+    expect(japanese.json().error).toMatchObject({ code: "PRODUCT_BARCODE_INVALID" });
+    expect(japanese.json().error.message).toContain("CODE128ラベルで印字できない文字");
+    expect(db.prepare("SELECT COUNT(*) AS count FROM print_jobs").get()).toEqual(jobsBefore);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM printer_operations").get()).toEqual(operationsBefore);
+  });
+
   it("旧defaultだけを品番・返品バーコード付きの新defaultへ自動移行する", () => {
     const db = openDatabase();
     db.prepare("DELETE FROM receipt_templates").run();
