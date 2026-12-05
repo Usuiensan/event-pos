@@ -84,6 +84,82 @@ describe("責任者運用ダッシュボード", () => {
     expect(close.statusCode).toBe(409); expect(close.json().error.code).toBe("ACTIVE_HOLDS_EXIST");
   });
 
+  it("在庫管理外で作った取り置きを翌営業に繰り越し、受取を確定しても新規引当を保つ（F-164）", async () => {
+    const db = openDatabase();
+    const app = buildApp({ database: db });
+    apps.push(app);
+    const eventId = "dashboard-untracked-hold";
+    const registerId = "register-1";
+    const terminal = { terminalId: registerId };
+    const firstDate = "2026-12-04";
+    const nextDate = "2026-12-05";
+    const productCode = "BOOK";
+    const base = `/api/v1/events/${eventId}`;
+    const save = (openingQuantity: number | null) => app.inject({ method: "PUT", url: `${base}/catalog`, payload: {
+      eventId, products: [{ productCode, name: "試験商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity } }],
+      quickEntries: [],
+    } });
+    const current = async () => (await app.inject({ url: `/api/v1/business-sessions/current?eventId=${eventId}` })).json().session.businessSessionId;
+    const inventory = async () => (await app.inject({ url: `${base}/inventory` })).json().products[0];
+    const startDraft = async (businessDate: string) => {
+      const response = await app.inject({ method: "POST", url: `/api/v1/registers/${registerId}/sale-drafts`, payload: { eventId, businessDate, ...terminal, staffId: "001" } });
+      expect(response.statusCode, response.body).toBe(201);
+      return response.json<{ draftId: string; version: number }>();
+    };
+    const convert = async (businessDate: string, quantity: number) => {
+      const { draftId, version } = await startDraft(businessDate);
+      const added = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draftId}/lines`, headers: { "if-match": String(version) }, payload: { productCode, quantity } });
+      expect(added.statusCode, added.body).toBe(201);
+      return app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId, registerId, ...terminal, draftId, version: added.json().version } });
+    };
+
+    expect((await save(null)).statusCode).toBe(200);
+    const cashSessionId = await openRegisterForTest(app, eventId, firstDate, registerId);
+    const firstBusiness = await current();
+    const oldHold = await convert(firstDate, 2);
+    expect(oldHold.statusCode, oldHold.body).toBe(201);
+    const holdUrl = `/api/v1/holds/${oldHold.json().holdId}`;
+    expect(await inventory()).toMatchObject({ tracked: false, reserved: null });
+    expect(db.prepare("SELECT reserved FROM inventory_balances WHERE event_id=?").get(eventId)).toEqual({ reserved: 0 });
+    expect(db.prepare("SELECT quantity, reserves_inventory FROM hold_lines WHERE hold_id=?").get(oldHold.json().holdId))
+      .toEqual({ quantity: 2, reserves_inventory: 0 });
+    expect((await app.inject({ method: "POST", url: `${holdUrl}/carry-request`, payload: terminal })).statusCode).toBe(200);
+    expect((await app.inject({
+      method: "POST", url: `/api/v1/cash-sessions/${cashSessionId}/checks/closing`, payload: { ...terminal, counted: [] },
+      headers: { "idempotency-key": "f164-close" },
+    })).statusCode).toBe(201);
+    expect((await app.inject({ method: "POST", url: `/api/v1/business-sessions/${firstBusiness}/close`, payload: terminal })).statusCode).toBe(200);
+
+    expect((await save(1)).statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, nextDate, registerId);
+    const carried = await app.inject({ method: "POST", url: `${holdUrl}/carry`, payload: { ...terminal, businessSessionId: await current() } });
+    expect(carried.statusCode, carried.body).toBe(200);
+    expect(await inventory()).toMatchObject({ tracked: true, remaining: 1, reserved: 0, available: 1 });
+    const dashboard = await app.inject({
+      url: `/api/v1/operations/dashboard?eventId=${eventId}&businessDate=${nextDate}`,
+      headers: { "x-pos-role": "manager", "x-pos-actor-id": "001" },
+    });
+    expect(dashboard.statusCode, dashboard.body).toBe(200);
+    expect(dashboard.json().holds.confirmationRequired).toEqual([]);
+    const newHold = await convert(nextDate, 1);
+    expect(newHold.statusCode, newHold.body).toBe(201);
+    expect(await inventory()).toMatchObject({ remaining: 1, reserved: 1, available: 0 });
+
+    const draft = await startDraft(nextDate);
+    const draftUrl = `/api/v1/sale-drafts/${draft.draftId}`;
+    const claimed = await app.inject({ method: "POST", url: `${holdUrl}/claim`, payload: draft });
+    expect(claimed.statusCode, claimed.body).toBe(200);
+    const paid = await app.inject({ method: "POST", url: `${draftUrl}/payments`, headers: { "if-match": String(claimed.json().version) }, payload: { kind: "credit" } });
+    expect(paid.statusCode, paid.body).toBe(201);
+    const finalized = await app.inject({
+      method: "POST", url: `${draftUrl}/finalize`, headers: { "idempotency-key": "f164-pickup" }, payload: { version: paid.json().version },
+    });
+    expect(finalized.statusCode, finalized.body).toBe(201);
+    expect(await inventory()).toMatchObject({ remaining: -1, reserved: 1, available: -2 });
+    expect(db.prepare("SELECT type, quantity_delta FROM inventory_movements WHERE event_id=?").all(eventId))
+      .toEqual([{ type: "sale", quantity_delta: -2 }]);
+  });
+
   it("受取直後と保留中は閉局阻害一覧に表示し、受取会計の確定後に消す（F-054）", async () => {
     const app = buildApp({ database: openDatabase() }); apps.push(app);
     const eventId = "dashboard-pickup";

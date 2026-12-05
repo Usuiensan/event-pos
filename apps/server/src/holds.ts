@@ -66,17 +66,18 @@ export function createHold(db: PosDatabase, input: HoldInput) {
       if (!Number.isSafeInteger(requested.quantity) || requested.quantity < 1) throw new CheckoutError(400, "HOLD_QUANTITY_INVALID", "取り置き数は1以上の整数です");
       const product = db.prepare("SELECT product_id,product_code,name,sale_state,provisional FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, requested.productCode) as { product_id: string; product_code: string; name: string; sale_state: string; provisional: number } | undefined;
       if (!product) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
-      const reservesInventory = product.provisional !== 1;
-      const inventory = reservesInventory ? db.prepare(`SELECT json_extract(p.value,'$.inventory.openingQuantity') AS opening_quantity,
+      const isProvisional = product.provisional === 1;
+      const inventory = !isProvisional ? db.prepare(`SELECT json_extract(p.value,'$.inventory.openingQuantity') AS opening_quantity,
           COALESCE((SELECT SUM(quantity_delta) FROM inventory_movements WHERE event_id=? AND product_id=?),0) AS quantity_delta,
           COALESCE(b.reserved,0) AS reserved
         FROM event_catalogs c, json_each(c.catalog_json,'$.products') p
         LEFT JOIN inventory_balances b ON b.event_id=c.event_id AND b.product_id=?
         WHERE c.event_id=? AND json_extract(p.value,'$.productCode')=?`).get(input.eventId, product.product_id, product.product_id, input.eventId, product.product_code) as { opening_quantity: number | null; quantity_delta: number; reserved: number } | undefined : undefined;
       // 現行カタログから削除された通常商品は取り置きできない（F-103）。
-      if (reservesInventory && !inventory) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
+      if (!isProvisional && !inventory) throw new CheckoutError(404, "PRODUCT_NOT_FOUND", "取り置き商品が見つかりません", { productCode: requested.productCode });
       if (product.sale_state !== "on_sale") throw new CheckoutError(409, "PRODUCT_OFF_SALE", "販売停止中の商品です", { productCode: requested.productCode });
       const remaining = inventory && inventory.opening_quantity !== null ? Number(inventory.opening_quantity) + Number(inventory.quantity_delta) : null;
+      const reservesInventory = remaining !== null;
       const alreadyClaimed = claimedInCall.get(product.product_id) ?? 0;
       const shortage = remaining === null ? 0 : Math.max(0, requested.quantity - Math.max(0, remaining - Number(inventory?.reserved ?? 0) - alreadyClaimed));
       if (shortage && !input.allowShortage) throw new CheckoutError(409, "HOLD_STOCK_SHORTAGE", "在庫不足のため明示続行が必要です", { productCode: requested.productCode, shortage });

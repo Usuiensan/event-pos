@@ -19,14 +19,16 @@ const holdProducts = [
 const stoppedHoldProducts = [holdProducts[0]!, { ...holdProducts[1]!, saleState: "off_sale" }];
 const offSaleError = { code: "PRODUCT_OFF_SALE", message: "販売停止中の商品です", details: { productCode: "00000002" } };
 
-async function prepareDraftForHold(products = [{ ...catalog.products[0]!, inventory: { openingQuantity: 3 } }]) {
+type HoldTestProduct = typeof catalog.products[number] & { inventory?: { openingQuantity: number } };
+
+async function prepareDraftForHold(products: HoldTestProduct[] = [{ ...catalog.products[0]!, inventory: { openingQuantity: 3 } }]) {
   const db = openDatabase();
   const app = buildApp({ database: db });
   apps.push(app);
   const { eventId } = catalog;
   const registerId = "register-1";
   const businessDate = "2026-08-03";
-  const saveProducts = (products: typeof holdProducts) => app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: { ...catalog, products } });
+  const saveProducts = (products: HoldTestProduct[]) => app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: { ...catalog, products } });
   expect((await saveProducts(products)).statusCode).toBe(200);
   await openRegisterForTest(app, eventId, businessDate, registerId);
   const startDraft = async (lines = products) => {
@@ -310,6 +312,35 @@ describe("取り置き",()=>{
     expect(claimed.json().lines).toMatchObject(lines);
   });
 
+  it("期首数量を省略した商品の取り置きを解除しても、在庫管理開始後の引当を保つ（F-164）", async () => {
+    const product = catalog.products[0]!;
+    const { app, db, submitLines, saveProducts, inventory } = await prepareDraftForHold([product]);
+    const lines = [{ productCode: product.productCode, quantity: 1 }];
+    const oldHold = await submitLines(lines);
+    expect(oldHold.statusCode, oldHold.body).toBe(201);
+    const { holdId } = oldHold.json();
+    expect((await inventory())[0]).toMatchObject({ tracked: false, reserved: null });
+    expect(db.prepare("SELECT reserved FROM inventory_balances WHERE event_id=?").get(catalog.eventId)).toEqual({ reserved: 0 });
+    expect(db.prepare("SELECT reserves_inventory FROM hold_lines WHERE hold_id=?").get(holdId)).toEqual({ reserves_inventory: 0 });
+
+    const saved = await saveProducts([{ ...product, inventory: { openingQuantity: 1 } }]);
+    expect(saved.statusCode, saved.body).toBe(200);
+    const newHold = await submitLines(lines);
+    expect(newHold.statusCode, newHold.body).toBe(201);
+    const released = await app.inject({ method: "POST", url: `/api/v1/holds/${holdId}/release`, payload: { reason: "来場取消" } });
+    expect(released.statusCode, released.body).toBe(200);
+    expect((await inventory())[0]).toMatchObject({ remaining: 1, reserved: 1, available: 0 });
+  });
+
+  it("期首数量が0の商品は明細指定と下書き変換の両方で在庫不足になる（F-164）", async () => {
+    const product = { ...catalog.products[0]!, inventory: { openingQuantity: 0 } };
+    const { startDraft, submit, submitLines } = await prepareDraftForHold([product]);
+    for (const response of [await submitLines([{ productCode: product.productCode, quantity: 1 }]), await submit(await startDraft())]) {
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json().error).toMatchObject({ code: "HOLD_STOCK_SHORTAGE", details: { shortage: 1 } });
+    }
+  });
+
   it("期首在庫と移動台帳を基準に取り置きを作成し、検索結果を画面用DTOで返す",async()=>{
     const db=openDatabase(); const app=buildApp({database:db});apps.push(app); await app.inject({method:"PUT",url:"/api/v1/events/hold-event/catalog",payload:trackedCatalog});
     expect(db.prepare("SELECT on_hand FROM inventory_balances WHERE event_id=? AND product_id=?").get("hold-event","hold-event:00000001")).toMatchObject({on_hand:10});
@@ -323,7 +354,7 @@ describe("取り置き",()=>{
     expect(typeof found.json().lines).toBe("object"); expect(Array.isArray(found.json().lines)).toBe(true);
   });
   it("共通受付番号で在庫を予約し、claimと解除を追記的に管理する",async()=>{
-    const db=openDatabase(); const app=buildApp({database:db});apps.push(app); await app.inject({method:"PUT",url:"/api/v1/events/hold-event/catalog",payload:catalog});
+    const db=openDatabase(); const app=buildApp({database:db});apps.push(app); await app.inject({method:"PUT",url:"/api/v1/events/hold-event/catalog",payload:trackedCatalog});
     const operator={}; await openRegisterForTest(app,catalog.eventId,"2026-08-03","register-1");
     const productId="hold-event:00000001"; db.prepare("UPDATE inventory_balances SET on_hand=3 WHERE event_id=? AND product_id=?").run(catalog.eventId,productId);
     const hold=await app.inject({method:"POST",url:"/api/v1/holds",headers:operator,payload:{eventId:catalog.eventId,registerId:"register-1",terminalId:"register-1",lines:[{productCode:"00000001",quantity:2}]}}); expect(hold.statusCode).toBe(201); expect(hold.json().publicReferenceDisplay).toMatch(/^01000-/);
@@ -560,7 +591,7 @@ describe("取り置き",()=>{
   });
   it("繰越済みの取り置きへの再度の繰越予約は409で拒否され、受付番号・在庫引当・予約履歴を維持する", async () => {
     const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
-    await app.inject({ method: "PUT", url: "/api/v1/events/hold-event/catalog", payload: catalog });
+    await app.inject({ method: "PUT", url: "/api/v1/events/hold-event/catalog", payload: trackedCatalog });
     const firstCashSessionId = await openRegisterForTest(app, catalog.eventId, "2026-08-03", "register-1");
     db.prepare("UPDATE inventory_balances SET on_hand=1 WHERE event_id=? AND product_id=?").run(catalog.eventId, "hold-event:00000001");
     const hold = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId: catalog.eventId, registerId: "register-1", terminalId: "register-1", lines: [{ productCode: "00000001", quantity: 1 }] } });
@@ -587,7 +618,7 @@ describe("取り置き",()=>{
   });
   it("繰越予約をした営業と同じ営業での有効化は409で拒否され、翌営業では同じ受付番号を有効化できる（F-051）", async () => {
     const db = openDatabase(); const app = buildApp({ database: db }); apps.push(app);
-    await app.inject({ method: "PUT", url: "/api/v1/events/hold-event/catalog", payload: catalog });
+    await app.inject({ method: "PUT", url: "/api/v1/events/hold-event/catalog", payload: trackedCatalog });
     const firstCashSessionId = await openRegisterForTest(app, catalog.eventId, "2026-08-03", "register-1");
     db.prepare("UPDATE inventory_balances SET on_hand=1 WHERE event_id=? AND product_id=?").run(catalog.eventId, "hold-event:00000001");
     const hold = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId: catalog.eventId, registerId: "register-1", terminalId: "register-1", lines: [{ productCode: "00000001", quantity: 1 }] } });
