@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { ReceiptSnapshot } from "@event-pos/receipt-template";
+import { importEventCatalog, parseDatedPublicReference } from "@event-pos/contracts";
 import type { PosDatabase } from "./db.js";
-import { parseDatedPublicReference } from "@event-pos/contracts";
+import { getCatalog } from "./db.js";
 import { allocatePublicReference, businessDateYYMMDD, CheckoutError, uuidV7 } from "./checkout-store.js";
 import { renderReceipt } from "./receipt-store.js";
 
@@ -78,7 +79,13 @@ export function createManualRefund(db: PosDatabase, input: ManualRefundInput) {
     const replay = db.prepare("SELECT request_hash,response_json FROM idempotency_records WHERE scope='manual-refund' AND idempotency_key=?").get(input.idempotencyKey) as { request_hash: string; response_json: string } | undefined;
     if (replay) { if (replay.request_hash !== requestHash) throw new CheckoutError(409, "IDEMPOTENCY_KEY_REUSED", "同じIdempotency-Keyが異なる返金に使用されています"); db.exec("COMMIT"); return JSON.parse(replay.response_json); }
     // 商品の存在確認は冪等リプレイ照合の後に行う。確定後に商品がマスタから消えても、記録済みの結果を再送で受け取れるようにするため。
-    const product = input.productCode ? db.prepare("SELECT product_id,product_code,name FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, input.productCode) as { product_id: string; product_code: string; name: string } | undefined : undefined;
+    // カタログから外れた商品の行は event_products に履歴として残るため、現行カタログに載っている
+    // コード（または仮登録中の商品）だけを商品として扱う（F-163）。現行カタログに無いコードは
+    // 未知コードとして確認フローへ回し、確認なしでは 400、確認ありではコードなし返金（在庫不変）にする。
+    const currentCatalog = input.productCode ? getCatalog(db, input.eventId) : undefined;
+    const inCurrentCatalog = input.productCode && currentCatalog ? importEventCatalog(currentCatalog.catalogJson).products.some((candidate) => candidate.productCode === input.productCode) : false;
+    const productRow = input.productCode ? db.prepare("SELECT product_id,product_code,name,provisional FROM event_products WHERE event_id=? AND product_code=?").get(input.eventId, input.productCode) as { product_id: string; product_code: string; name: string; provisional: number } | undefined : undefined;
+    const product = productRow && (inCurrentCatalog || Number(productRow.provisional) === 1) ? productRow : undefined;
     const productCodeNotFound = !!input.productCode && !product;
     if (productCodeNotFound && input.confirmWithoutProductCode !== true) throw new CheckoutError(400, "PRODUCT_CODE_NOT_FOUND", `商品コード「${input.productCode}」は商品マスタに存在しません`);
     const quantity = product ? requestedQuantity : 1;
