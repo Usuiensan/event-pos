@@ -128,6 +128,11 @@ export function applyCheckoutSchema(db: PosDatabase): void {
       responded_at TEXT,
       FOREIGN KEY(draft_id) REFERENCES sale_drafts(draft_id)
     );
+    CREATE TABLE IF NOT EXISTS age_confirmation_cancellations (
+      draft_id TEXT NOT NULL REFERENCES sale_drafts(draft_id),
+      request_id TEXT NOT NULL,
+      PRIMARY KEY(draft_id, request_id)
+    );
     CREATE TABLE IF NOT EXISTS public_reference_counters (
       event_id TEXT NOT NULL,
       business_date TEXT NOT NULL,

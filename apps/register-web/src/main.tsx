@@ -6,7 +6,7 @@ import { demoCatalog } from "./demo-catalog.js";
 import { normalizeResponsibleNumber } from "./responsible-number.js";
 import { convertToTenThousands } from "./tender-input.js";
 import { EMPTY_PAYMENT_SUMMARY, paymentSummaryFromTotals, summarizePayments, type PaymentSummary } from "./payment-summary.js";
-import { CheckoutApiError, apiUrl, checkoutApi, type AuthActor, type BackupArtifactDto, type BusinessSessionDto, type CheckoutDraft, type CheckoutDraftPayment, type CustomerDisplayStatus, type CustomerProjection, type ParkedDraftDto, type PaymentKind, type PrintJobDto, type RegisterStateDto, type TransactionDto } from "./checkout-api.js";
+import { CheckoutApiError, apiUrl, checkoutApi, type AgeConfirmationRequestKey, type AuthActor, type BackupArtifactDto, type BusinessSessionDto, type CheckoutDraft, type CheckoutDraftPayment, type CustomerDisplayStatus, type CustomerProjection, type ParkedDraftDto, type PaymentKind, type PrintJobDto, type RegisterStateDto, type TransactionDto } from "./checkout-api.js";
 import { RegisteredPayments } from "./registered-payments.js";
 import { canCancelDraftRegistration, canOpenDraftPayment } from "./draft-resolution.js";
 import { loadAudioSettings, normalizeAudioSettings, storeAudioSettings, type AudioSettings } from "./audio-settings.js";
@@ -188,8 +188,21 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const [customerDisplayAvailable, setCustomerDisplayAvailable] = useState(false);
   const [ageConfirmationRequest, setAgeConfirmationRequest] = useState<CustomerDisplayStatus["ageConfirmation"]>(null);
   const ageConfirmationSignalRef = useRef<AbortSignal | null>(null);
-  const staffAgeRequestRef = useRef<{ id: Promise<string | null>; confirming: boolean; draftId: string; quantity?: number } | null>(null);
+  const staffAgeRequestRef = useRef<{ key: AgeConfirmationRequestKey; ready: Promise<boolean>; confirming: boolean; quantity: number } | null>(null);
   const registerId = `register-${registerNumber}`;
+  const ageStorageKey = storageKey(`age-confirmation-${isTrainingMode() ? "training" : "live"}`);
+  const storedAgeRequests = (): AgeConfirmationRequestKey[] => JSON.parse(sessionStorage.getItem(ageStorageKey) ?? "[]");
+  const cancelStoredAgeRequest = async (key: AgeConfirmationRequestKey) => {
+    await checkoutApi.cancelAgeConfirmationRequest(registerId, key);
+    const remaining = storedAgeRequests().filter((item) => item.requestId !== key.requestId);
+    if (remaining.length) sessionStorage.setItem(ageStorageKey, JSON.stringify(remaining));
+    else sessionStorage.removeItem(ageStorageKey);
+  };
+  const cancelInactiveAgeRequests = async () => {
+    await Promise.all(storedAgeRequests()
+      .filter((key) => key.requestId !== staffAgeRequestRef.current?.key.requestId)
+      .map(cancelStoredAgeRequest));
+  };
   const [terminalId] = useState(() => {
     if (role === "staff") return registerId;
     const key = storageKey("customer-terminal-id");
@@ -616,7 +629,14 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     setAgeFlowState("idle");
     let sequence = 0;
     let appliedSequence = 0;
+    let canceling = false;
     const refresh = () => {
+      if (role === "staff" && !canceling) {
+        canceling = true;
+        void cancelInactiveAgeRequests().catch(() => {
+          // 照合情報を残し、次回の更新で取消を再試行する。
+        }).finally(() => { canceling = false; });
+      }
       const sentSequence = ++sequence;
       void checkoutApi.getCustomerDisplayStatus(registerId, catalog.eventId, signal).then((status) => {
         if (signal.aborted || sentSequence < appliedSequence) return;
@@ -624,11 +644,8 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
         setServerOnline(true); setCustomerDisplayAvailable(status.available);
         const request = status.ageConfirmation?.state === "canceled" ? null : status.ageConfirmation;
         setAgeConfirmationRequest(request);
-        if (role === "staff" && request?.state === "acknowledged") {
-          const pendingRequest = staffAgeRequestRef.current;
-          void pendingRequest?.id.then((requestId) => {
-            if (!signal.aborted && sentSequence === appliedSequence && staffAgeRequestRef.current === pendingRequest && request.requestId === requestId) setAgeFlowState("staff_pending");
-          });
+        if (role === "staff" && request?.state === "acknowledged" && request.requestId === staffAgeRequestRef.current?.key.requestId) {
+          setAgeFlowState("staff_pending");
         }
       }).catch(() => {
         if (!signal.aborted && sentSequence >= appliedSequence) { setServerOnline(false); setCustomerDisplayAvailable(false); }
@@ -840,26 +857,12 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     const draft = target ?? draftRef.current;
     const pending = draft?.pendingAgeVerification;
     if (!draft || !pending || draft.state === "completed") return false;
-    if (ageProduct || ageOnlyCheck) return true;
+    if (staffAgeRequestRef.current) return true;
     const label = activeCart.find((line) => (ageRequirement(line.product) ?? 0) >= pending)?.product.name ?? "年齢確認が必要な商品";
     setAgeOnlyCheck({ minimumAge: pending, label });
     setAgeFlowState("customer_pending");
     setAgeConfirmationRequest(null);
-    const pendingRequest = checkoutApi.createAgeConfirmationRequest(registerId, draft.draftId, pending)
-      .then(({ requestId }) => {
-        if (staffAgeRequestRef.current?.id === pendingRequest) speakAgeCheckRequired(routedSpeech);
-        return requestId;
-      })
-      .catch((error) => {
-        if (staffAgeRequestRef.current?.id === pendingRequest) {
-          staffAgeRequestRef.current = null;
-          setAgeOnlyCheck(null);
-          setAgeFlowState("idle");
-          showSystemError(errorMessage(error), error);
-        }
-        return null;
-      });
-    staffAgeRequestRef.current = { id: pendingRequest, confirming: false, draftId: draft.draftId };
+    beginAgeConfirmation(draft, pending);
     return true;
   };
   const requiredAgeForAddition = (draft: CheckoutDraft, product: ProductDefinition): 18 | 20 | null => {
@@ -872,21 +875,36 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const requestAgeForProduct = (draft: CheckoutDraft, product: ProductDefinition, requiredAge: 18 | 20, quantity: number) => {
     if (staffAgeRequestRef.current) return;
     setAgeProduct(product); setAgeFlowState("customer_pending"); setAgeConfirmationRequest(null);
-    const pendingRequest = checkoutApi.createAgeConfirmationRequest(registerId, draft.draftId, requiredAge)
-      .then(({ requestId }) => {
-        if (staffAgeRequestRef.current?.id === pendingRequest) speakAgeCheckRequired(routedSpeech);
-        return requestId;
-      })
-      .catch((error) => {
-        if (staffAgeRequestRef.current?.id === pendingRequest) {
-          staffAgeRequestRef.current = null;
-          setAgeProduct(null);
-          setAgeFlowState("idle");
+    beginAgeConfirmation(draft, requiredAge, quantity);
+  };
+  const beginAgeConfirmation = (draft: CheckoutDraft, minimumAge: 18 | 20, quantity = 1) => {
+    const cashSessionId = registerState?.session_id;
+    if (!cashSessionId) {
+      closeAgeConfirmation();
+      return showOperationError("開局中のレジがありません。");
+    }
+    try {
+      const key = { requestId: createUuid(), draftId: draft.draftId, eventId: draft.eventId, cashSessionId };
+      sessionStorage.setItem(ageStorageKey, JSON.stringify([...storedAgeRequests(), key]));
+      const ready = Promise.resolve().then(cancelInactiveAgeRequests).then(async () => {
+        if (staffAgeRequestRef.current !== pendingRequest) return false;
+        const request = await checkoutApi.createAgeConfirmationRequest(registerId, key, minimumAge);
+        if (request.state === "canceled" || staffAgeRequestRef.current !== pendingRequest) return false;
+        speakAgeCheckRequired(routedSpeech);
+        return true;
+      }).catch((error) => {
+        if (staffAgeRequestRef.current === pendingRequest) {
+          closeAgeConfirmation();
           showSystemError(errorMessage(error), error);
         }
-        return null;
+        return false;
       });
-    staffAgeRequestRef.current = { id: pendingRequest, confirming: false, draftId: draft.draftId, quantity };
+      const pendingRequest = { key, ready, confirming: false, quantity };
+      staffAgeRequestRef.current = pendingRequest;
+    } catch (error) {
+      closeAgeConfirmation();
+      showSystemError(errorMessage(error), error);
+    }
   };
   const addProduct = async (product: ProductDefinition, quantity = 1) => {
     setCancelFeedback(null);
@@ -1006,7 +1024,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     setLifecycleLoading(true); setLifecycleError("");
     void checkoutApi.signIn(catalog.eventId, normalized, registerId).then((actor) => { setResponsibleNumber(normalized); setSignedInResponsibleNumber(actor.responsibleNumber); setSignedInUser(actor.displayName); setAuthActor(actor); setShowSignIn(false); }).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false));
   };
-  const cancelRegistration = () => { if (checkoutLocked || draftRef.current?.state === "completed") return showOperationError("この取引は会計済みです。登録中止はできません。"); const draft = draftRef.current; if (!draft) return; void checkoutApi.cancelDraft(draft.draftId, draft.version).then((next) => { const request = staffAgeRequestRef.current ? null : ageConfirmationRequest; applyDraft(next); if (request) return checkoutApi.cancelAgeConfirmationRequest(registerId, request.requestId); }).catch((error) => showSystemError(errorMessage(error), error)); };
+  const cancelRegistration = () => { if (checkoutLocked || draftRef.current?.state === "completed") return showOperationError("この取引は会計済みです。登録中止はできません。"); const draft = draftRef.current; if (!draft) return; void checkoutApi.cancelDraft(draft.draftId, draft.version).then(applyDraft).catch((error) => showSystemError(errorMessage(error), error)); };
   const selectedLineItem = selectedLine !== null ? cart[selectedLine] : undefined;
   const selectedLineCalculation = selectedLineItem?.lineId ? serverDraft?.calculation.lines.find((line) => line.lineId === selectedLineItem.lineId) : undefined;
   const selectedLineAmount = selectedLineCalculation?.netYen ?? (selectedLineItem ? selectedLineItem.product.priceInclTax * selectedLineItem.quantity : 0);
@@ -1049,9 +1067,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     setAgeConfirmationRequest(null);
     setAgeProduct(null);
     setAgeOnlyCheck(null);
-    void pendingRequest?.id.then((requestId) => {
-      if (requestId) return checkoutApi.cancelAgeConfirmationRequest(registerId, requestId);
-    }).catch((error) => showSystemError(errorMessage(error), error));
+    if (pendingRequest) void cancelStoredAgeRequest(pendingRequest.key).catch((error) => showSystemError(errorMessage(error), error));
   };
   const confirmAge = async () => {
     if (checkoutLocked || draftRef.current?.state === "completed") return showOperationError("この取引は会計済みです。年齢確認は変更できません。");
@@ -1060,19 +1076,19 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     const pendingRequest = staffAgeRequestRef.current;
     if (!minimumAge || !pendingRequest || pendingRequest.confirming) return;
     pendingRequest.confirming = true;
-    if (!(await pendingRequest.id) || staffAgeRequestRef.current !== pendingRequest) return;
+    if (!(await pendingRequest.ready) || staffAgeRequestRef.current !== pendingRequest) return;
     const reportDraftSwitch = () => {
       closeAgeConfirmation();
       showOperationError("会計が切り替わったため、年齢確認を記録しませんでした。現在の会計で再度確認してください。");
     };
     const current = draftRef.current;
-    if (current?.draftId !== pendingRequest.draftId || !isActiveDraft(current.state)) return reportDraftSwitch();
+    if (current?.draftId !== pendingRequest.key.draftId || !isActiveDraft(current.state)) return reportDraftSwitch();
 
     // 年齢確認待ちの間に保持した設定数量で登録する（F-084）。
-    const quantity = pendingRequest.quantity ?? 1;
+    const quantity = pendingRequest.quantity;
     const next = await runDraftMutation(async (draft) => {
       if (staffAgeRequestRef.current !== pendingRequest) return null;
-      if (draft.draftId !== pendingRequest.draftId) {
+      if (draft.draftId !== pendingRequest.key.draftId) {
         reportDraftSwitch();
         return null;
       }

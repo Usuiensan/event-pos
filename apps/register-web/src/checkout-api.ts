@@ -79,6 +79,8 @@ export type CustomerProjection = {
   totals: { subtotalYen: number; discountYen: number; taxYen: number; totalYen: number };
   payment: { state: "waiting" | "entered" | "completed"; kinds: PaymentKind[]; tenderedYen?: number; changeYen?: number };
 };
+export type AgeConfirmationRequestKey = { requestId: string; draftId: string; eventId: string; cashSessionId: string };
+
 export type CustomerDisplayStatus = {
   registerId: string;
   available: boolean;
@@ -220,8 +222,8 @@ export const checkoutApi = {
   announceSpeech: (registerId: string, text: string) => request<{ sequence: number; targetRole: "staff" | "customer"; targetTerminalId?: string }>(`/api/v1/registers/${encodeURIComponent(registerId)}/audio-announcements`, { method: "POST", body: body({ text }) }),
   getAudioAnnouncements: (terminalId: string, registerId: string, after = 0) => request<{ announcements: AudioAnnouncement[] }>(`/api/v1/customer-displays/${encodeURIComponent(terminalId)}/audio-announcements?registerId=${encodeURIComponent(registerId)}&after=${after}`),
   acknowledgeAudioAnnouncement: (terminalId: string, sequence: number) => request<void>(`/api/v1/customer-displays/${encodeURIComponent(terminalId)}/audio-announcements/${sequence}/ack`, { method: "POST" }),
-  createAgeConfirmationRequest: (registerId: string, draftId: string, minimumAge: 18 | 20) => request<NonNullable<CustomerDisplayStatus["ageConfirmation"]>>(`/api/v1/registers/${encodeURIComponent(registerId)}/age-confirmation-requests`, { method: "POST", body: body({ draftId, minimumAge }) }),
-  cancelAgeConfirmationRequest: (registerId: string, requestId: string) => request<void>(`/api/v1/registers/${encodeURIComponent(registerId)}/age-confirmation-requests/${encodeURIComponent(requestId)}`, { method: "DELETE" }),
+  createAgeConfirmationRequest: (registerId: string, key: AgeConfirmationRequestKey, minimumAge: 18 | 20) => request<NonNullable<CustomerDisplayStatus["ageConfirmation"]>>(`/api/v1/registers/${encodeURIComponent(registerId)}/age-confirmation-requests`, { method: "POST", body: body({ ...key, minimumAge }) }),
+  cancelAgeConfirmationRequest: (registerId: string, { requestId, ...scope }: AgeConfirmationRequestKey) => request<void>(`/api/v1/registers/${encodeURIComponent(registerId)}/age-confirmation-requests/${encodeURIComponent(requestId)}?${new URLSearchParams(scope)}`, { method: "DELETE" }),
   saveErrorReport: (errorId: string, content: string) => request<void>("/api/v1/error-reports", { method: "POST", body: body({ errorId, content }) }),
   acknowledgeAgeConfirmation: (terminalId: string, registerId: string, requestId: string) => request<NonNullable<CustomerDisplayStatus["ageConfirmation"]>>(`/api/v1/customer-displays/${encodeURIComponent(terminalId)}/age-confirmations`, { method: "POST", body: body({ registerId, requestId, response: "yes" }) }),
 };
