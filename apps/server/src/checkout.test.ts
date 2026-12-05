@@ -81,6 +81,7 @@ async function prepareManualRefund() {
   const terminalId = "register-1";
   const cashSessionId = await openRegisterForTest(app, catalog.eventId, "2026-08-02", terminalId);
   return {
+    app,
     db,
     refund: (productCode: string, confirmWithoutProductCode?: boolean) => app.inject({
       method: "POST",
@@ -414,6 +415,24 @@ describe("durable checkout API", () => {
     expect(replay.statusCode).toBe(201);
     expect(replay.json().transactionId).toBe(transactionId);
   });
+  it("カタログから削除した商品コードの例外返金は確認なしで拒否し、確認ありではコードなし返金で在庫は戻さない（F-163）", async () => {
+    const { app, db, refund } = await prepareManualRefund();
+    await installCatalog(app, { ...catalog, products: catalog.products.filter((product) => product.productCode !== "00000001"), quickEntries: [], autoDiscountRules: [] });
+    const before = db.prepare("SELECT COUNT(*) AS count FROM inventory_movements").get();
+    const rejected = await refund("00000001");
+    expect(rejected.statusCode).toBe(400);
+    expect(rejected.json().error).toMatchObject({ code: "PRODUCT_CODE_NOT_FOUND", message: "商品コード「00000001」は商品マスタに存在しません" });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM transactions").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM inventory_movements").get()).toEqual(before);
+    const confirmed = await refund("00000001", true);
+    expect(confirmed.statusCode).toBe(201);
+    const { transactionId } = confirmed.json();
+    expect(db.prepare("SELECT product_code,quantity FROM transaction_lines WHERE transaction_id=?").get(transactionId)).toEqual({ product_code: "MANUAL", quantity: -1 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM inventory_movements").get()).toEqual(before);
+    expect(db.prepare("SELECT on_hand FROM inventory_balances WHERE product_id=?").get(`${catalog.eventId}:00000001`)).toEqual({ on_hand: 0 });
+    const { detail_json } = db.prepare("SELECT detail_json FROM audit_log WHERE action='manual_refund' AND entity_id=?").get(transactionId) as { detail_json: string };
+    expect(JSON.parse(detail_json)).toMatchObject({ productCode: "00000001", productCodeNotFoundConfirmed: true });
+  });
   it("コードなし確認済みの例外返金を同じキーで再送しても二重登録しない", async () => {
     const { db, refund } = await prepareManualRefund();
     const first = await refund("99999999", true);
@@ -424,10 +443,10 @@ describe("durable checkout API", () => {
     expect(db.prepare("SELECT COUNT(*) AS count FROM transactions").get()).toEqual({ count: 1 });
   });
   it("例外返金の確定後に商品がマスタから消えても、同じキーの再送で記録済みの結果を返す", async () => {
-    const { db, refund } = await prepareManualRefund();
+    const { app, db, refund } = await prepareManualRefund();
     const first = await refund("00000001");
     expect(first.statusCode).toBe(201);
-    db.prepare("UPDATE event_products SET product_code='deleted-00000001' WHERE event_id=? AND product_code=?").run(catalog.eventId, "00000001");
+    await installCatalog(app, { ...catalog, products: catalog.products.filter((product) => product.productCode !== "00000001"), quickEntries: [], autoDiscountRules: [] });
     const replay = await refund("00000001");
     expect(replay.statusCode).toBe(201);
     expect(replay.json().transactionId).toBe(first.json().transactionId);
