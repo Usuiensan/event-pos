@@ -102,6 +102,9 @@ export function registerPrintingRoutes(app: FastifyInstance, options: { database
       if (!product) return error(reply, 404, "PRODUCT_NOT_FOUND", "商品が見つかりません");
       // "{" は Code 128 の制御記号として解釈され、別商品のバーコードになるため発行しない（F-129）。
       if (product.productCode.includes("{")) return error(reply, 422, "PRODUCT_BARCODE_INVALID", "商品コードにバーコードで表現できない文字が含まれています");
+      // CODE128 は ASCII しか印字できない。日本語などの非 ASCII を含むコードは、描画時の
+      // PRODUCT_BARCODE_LABEL_FAILED（理由が分からない）ではなく、ここで理由と代わりの操作を示して拒否する（F-166）。
+      if (Buffer.from(product.productCode, "ascii").toString("ascii") !== product.productCode) return error(reply, 422, "PRODUCT_BARCODE_INVALID", "この商品コードにはCODE128ラベルで印字できない文字が含まれています。バーコードラベルを発行するには、ASCIIの商品コードで登録し直してください");
       if (/^\d{13}$/.test(product.productCode)) {
         const sum = product.productCode.slice(0, 12).split("").reduce((total, digit, index) => total + Number(digit) * (index % 2 === 0 ? 1 : 3), 0);
         if ((10 - (sum % 10)) % 10 !== Number(product.productCode[12])) return error(reply, 422, "PRODUCT_BARCODE_INVALID", "13桁の商品コードのJANチェックデジットが不正です");
