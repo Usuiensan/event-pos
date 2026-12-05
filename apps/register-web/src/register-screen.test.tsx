@@ -1,9 +1,10 @@
 import { Children, isValidElement, type ReactNode } from "react";
 import { expect, it, vi } from "vitest";
-import type { ProductDefinition } from "@event-pos/contracts";
+import type { ProductDefinition, QuickEntry } from "@event-pos/contracts";
 import { buildApp } from "../../server/src/app.js";
 import { openDatabase } from "../../server/src/db.js";
 import { signInForTest } from "../../server/src/test-support.js";
+import { AgeConfirmationActions } from "./age-confirmation-actions.js";
 import { checkoutApi, type AuthActor, type CheckoutDraft } from "./checkout-api.js";
 
 const hooks = vi.hoisted(() => ({
@@ -55,7 +56,7 @@ function findButton(screen: ReactNode, label: string) {
     element.type === "button" && Children.toArray(element.props.children as ReactNode).join("") === label);
 }
 
-async function setup(responsibleNumber: string, products: ProductDefinition[] = []) {
+async function setup(responsibleNumber: string, products: ProductDefinition[] = [], quickEntries: QuickEntry[] = []) {
   const app = buildApp({ database: openDatabase(), requireAuth: true });
   const eventId = "dashboard-permission";
   const registerId = "register-1";
@@ -63,7 +64,7 @@ async function setup(responsibleNumber: string, products: ProductDefinition[] = 
   const catalog = {
     eventId,
     products,
-    quickEntries: [],
+    quickEntries,
     staffMembers: [
       { responsibleNumber: "001", displayName: "一般担当者", role: "operator" },
       { responsibleNumber: "002", displayName: "責任者", role: "manager" },
@@ -71,7 +72,7 @@ async function setup(responsibleNumber: string, products: ProductDefinition[] = 
   };
   vi.stubGlobal("document", { getElementById: () => ({}) });
   vi.stubGlobal("window", { location: { search: "?register=1&role=staff", port: "" }, setInterval: vi.fn(), clearInterval: vi.fn() });
-  vi.stubGlobal("localStorage", { getItem: () => null });
+  vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
   const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog });
   expect(saved.statusCode, saved.body).toBe(200);
   const headers = await signInForTest(app, { eventId, responsibleNumber, terminalId: registerId });
@@ -304,7 +305,7 @@ async function reprintScenario(staffMember: Record<string, unknown>) {
   const seeds = new Map<number, unknown>([
     [0, catalog], [1, "ready"], [4, completed], [9, responsibleNumber], [11, actor],
     [12, business], [13, cashSession], [22, "products"], [23, "business"],
-    [70, { ...transaction, job: canceled }],
+    [68, { ...transaction, job: canceled }],
   ]);
   return { app, api, actor, appNode, seeds, transaction, canceled };
 }
@@ -356,8 +357,8 @@ it("印刷処理中は責任者でも再印刷ボタンが無効になる（F-14
   const scenario = await reprintScenario({ responsibleNumber: "001", displayName: "管理者", role: "admin" });
   try {
     const seeds = new Map(scenario.seeds);
-    const completedTransaction = seeds.get(70) as { job: Record<string, unknown> };
-    seeds.set(70, { ...completedTransaction, job: { ...completedTransaction.job, state: "sending" } });
+    const completedTransaction = seeds.get(68) as { job: Record<string, unknown> };
+    seeds.set(68, { ...completedTransaction, job: { ...completedTransaction.job, state: "sending" } });
     const screen = renderApp(scenario.appNode, seeds);
     const reprint = findReprintButton(screen);
     expect(reprint).toBeDefined();
@@ -520,6 +521,116 @@ it("営業終了後の精算完了画面は、認証失効を返す定期取得�
     expect(containsText("サインオン（責任者入力）")).toBe(false);
   } finally {
     intervals.mockRestore();
+    vi.unstubAllGlobals();
+    await app.close();
+  }
+});
+
+it.each([
+  { label: "18歳商品", quantity: 1, needsCheck: true, reuseDraft: false },
+  { label: "18歳商品3点", quantity: 3, needsCheck: true, reuseDraft: false },
+  { label: "通常商品", quantity: 1, needsCheck: false, reuseDraft: false },
+  { label: "18歳商品", quantity: 1, needsCheck: false, reuseDraft: true },
+  { label: "18歳商品", quantity: 1, needsCheck: true, reuseDraft: true },
+])("完了画面から $label を選ぶと次の下書きで年齢確認を判定する（既存下書き $reuseDraft）", async ({ label, quantity, needsCheck, reuseDraft }) => {
+  const base = { priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" } as const;
+  const adult = { ...base, productCode: "00000018", name: "18歳商品", ageCheck: "18" } as const;
+  const ordinary = { ...base, productCode: "00000001", name: "通常商品" };
+  const { app, actor, catalog, businessSession, cashSession, appNode, headers } = await setup("002", [adult, ordinary], [
+    { id: "adult-3", label: "18歳商品3点", productCode: adult.productCode, quantity: 3 },
+  ]);
+  const registerId = "register-1";
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const response = await app.inject({
+      url, method: init?.method === "POST" ? "POST" : init?.method === "DELETE" ? "DELETE" : "GET",
+      headers: { ...Object.fromEntries(new Headers(init?.headers)), ...headers },
+      ...(typeof init?.body === "string" ? { payload: init.body } : {}),
+    });
+    return new Response(response.statusCode === 204 ? null : response.body, { status: response.statusCode });
+  });
+  Object.assign(window, { requestAnimationFrame: vi.fn(), setTimeout: vi.fn(), clearTimeout: vi.fn() });
+  const screen = () => renderApp(appNode);
+  const modal = () => allElements(screen()).find(({ props }) => props.className === "modal age-modal");
+  const click = (button: { props: Record<string, unknown> }) => (button.props.onClick as () => void)();
+  const status = () => checkoutApi.getCustomerDisplayStatus(registerId, catalog.eventId);
+  const getDraft = () => checkoutApi.getRegisterDraft(registerId, catalog.eventId);
+  const createDraft = () => checkoutApi.createDraft(registerId, {
+    eventId: catalog.eventId, businessDate: businessSession.businessDate,
+    staffId: actor.responsibleNumber, terminalId: registerId,
+  });
+  const verify20 = (draft: CheckoutDraft) => checkoutApi.addAgeVerification(draft.draftId, draft.version, {
+    minimumAge: 20, method: "id_visual", result: "passed", confirmerId: actor.responsibleNumber, terminalId: registerId,
+  });
+  let stopRestore: void | (() => void) = undefined;
+  let stopAgeStatus: void | (() => void) = undefined;
+  try {
+    const initial = await createDraft();
+    const prior = reuseDraft && !needsCheck ? initial : await verify20(initial);
+    const line = await checkoutApi.addLine(prior.draftId, prior.version, reuseDraft && !needsCheck ? ordinary.productCode : adult.productCode, 1);
+    const payment = await checkoutApi.addPayment(line.draftId, line.version, { kind: "cash", tenderedYen: 100 });
+    await checkoutApi.finalize(payment.draftId, payment.version, "f165-first-customer");
+
+    renderApp(appNode, baseSeeds(actor, catalog, businessSession, cashSession, [[23, "all"]]));
+    const restore = hooks.layouts.find(({ deps }) => deps?.[0] === actor && deps.includes(cashSession.session_id))!;
+    const ageStatus = hooks.layouts.find(({ deps }) => deps?.length === 3 && deps.includes("staff"))!;
+    stopRestore = restore.run();
+    stopAgeStatus = ageStatus.run();
+    await vi.waitFor(() => expect(findButton(screen(), "次の取引")).toBeDefined());
+    let existing = reuseDraft ? await verify20(await createDraft()) : null;
+    if (existing && needsCheck) {
+      // 時計が戻っても、後から登録された18歳の不合格で再確認が必要になる。
+      vi.setSystemTime(new Date(Date.parse(existing.ageVerifications[0]!.verifiedAt) - 1_000));
+      try {
+        const response = await app.inject({
+          method: "POST", url: `/api/v1/sale-drafts/${existing.draftId}/age-verifications`,
+          headers: { ...headers, "if-match": String(existing.version) },
+          payload: { minimumAge: 18, method: "id_visual", result: "failed", confirmerId: actor.responsibleNumber, terminalId: registerId },
+        });
+        expect(response.statusCode, response.body).toBe(201);
+        existing = response.json<CheckoutDraft>();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    const productButton = allElements(screen()).find(({ type, props }) =>
+      type === "button" && allElements(props.children as ReactNode).some((child) => child.props.children === label));
+    expect(productButton).toBeDefined();
+    click(productButton!);
+
+    let next!: CheckoutDraft;
+    await vi.waitFor(async () => {
+      next = await getDraft();
+      expect(next.draftId).not.toBe(prior.draftId);
+      if (needsCheck) expect(next.lines).toEqual([]);
+      else expect(next.lines).toHaveLength(1);
+    });
+    if (needsCheck) {
+      expect(next.ageVerifications).toEqual(existing?.ageVerifications ?? []);
+      await vi.waitFor(async () => {
+        expect((await status()).ageConfirmation).toMatchObject({ draftId: next.draftId, state: "requested", minimumAge: 18 });
+        expect(modal()).toBeDefined();
+      });
+      const actions = () => {
+        const element = allElements(modal()?.props.children as ReactNode).find(({ type }) => type === AgeConfirmationActions)!;
+        return AgeConfirmationActions(element.props as Parameters<typeof AgeConfirmationActions>[0]);
+      };
+      const press = (label: string) => (findButton(actions(), label)!.props.onPointerUp as () => void)();
+      press("客側スキップ");
+      const confirm = findButton(actions(), "確認できた")!.props.onPointerUp as () => void;
+      confirm();
+      confirm();
+    }
+    await vi.waitFor(async () => {
+      const updated = await getDraft();
+      expect(updated.draftId).toBe(existing?.draftId ?? next.draftId);
+      expect(updated.lines).toMatchObject([{ productCode: label === ordinary.name ? ordinary.productCode : adult.productCode, quantity }]);
+      expect(updated.ageVerifications).toHaveLength((existing?.ageVerifications.length ?? 0) + Number(needsCheck));
+      if (needsCheck) expect(updated.ageVerifications.at(-1)).toMatchObject({ minimumAge: 18, result: "passed", confirmerId: actor.responsibleNumber });
+      expect(modal()).toBeUndefined();
+    });
+  } finally {
+    stopAgeStatus?.();
+    stopRestore?.();
     vi.unstubAllGlobals();
     await app.close();
   }

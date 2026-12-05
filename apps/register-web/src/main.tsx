@@ -163,11 +163,8 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const [pendingPaymentMethod, setPendingPaymentMethod] = useState<"クレジット" | "売掛" | "無配" | null>(null);
   const [ageProduct, setAgeProduct] = useState<ProductDefinition | null>(null);
   // 取り置き受取など、年齢確認を経ずに明細だけが追加された会計のための「確認のみ」フロー（F-076）。
-  // 対象の下書きIDを保持し、確認記録はその下書きにだけ行う（明細は追加し直さない）。
-  const [ageOnlyCheck, setAgeOnlyCheck] = useState<{ draftId: string; minimumAge: 18 | 20; label: string } | null>(null);
+  const [ageOnlyCheck, setAgeOnlyCheck] = useState<{ minimumAge: 18 | 20; label: string } | null>(null);
   const [ageFlowState, setAgeFlowState] = useState<AgeFlowState>("idle");
-  const [ageVerified, setAgeVerified] = useState(false);
-  const [ageVerifiedMinimum, setAgeVerifiedMinimum] = useState<0 | 18 | 20>(0);
   const [received, setReceived] = useState(0);
   const [inputBuffer, setInputBuffer] = useState("");
   const [scanNotice, setScanNotice] = useState("");
@@ -191,7 +188,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const [customerDisplayAvailable, setCustomerDisplayAvailable] = useState(false);
   const [ageConfirmationRequest, setAgeConfirmationRequest] = useState<CustomerDisplayStatus["ageConfirmation"]>(null);
   const ageConfirmationSignalRef = useRef<AbortSignal | null>(null);
-  const staffAgeRequestRef = useRef<{ id: Promise<string | null>; confirming: boolean; quantity?: number } | null>(null);
+  const staffAgeRequestRef = useRef<{ id: Promise<string | null>; confirming: boolean; draftId: string; quantity?: number } | null>(null);
   const registerId = `register-${registerNumber}`;
   const [terminalId] = useState(() => {
     if (role === "staff") return registerId;
@@ -260,7 +257,6 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     setServerDraft(null); setCart([]); setAuthoritativeTotal(0); setProjectedDiscounts([]);
     setPaymentFinished(false); setCompletedPaymentLabel("現金"); setCompletedPaymentSummary(EMPTY_PAYMENT_SUMMARY); setReceived(0); setShowPayment(false); setPendingPaymentMethod(null);
     updateInputBuffer(""); setSelectedLine(null); setRecentAddedProducts([]); setLastAddedShortcut(null);
-    setAgeVerified(false); setAgeVerifiedMinimum(0);
   };
   const applyDraft = (draft: CheckoutDraft, force = false) => {
     const current = draftRef.current;
@@ -284,8 +280,6 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     if (draft.state === "payment" && draft.payments.length === 0) setShowPayment(true);
     if (completed) { setShowPayment(false); setPendingPaymentMethod(null); setSelectedLine(null); setShowPriceChange(false); setCancelConfirm(false); }
     if (canceled) { setShowPayment(false); setPendingPaymentMethod(null); setSelectedLine(null); setShowPriceChange(false); setCancelConfirm(false); setRecentAddedProducts([]); setLastAddedShortcut(null); setReceived(0); setCompletedPaymentSummary(EMPTY_PAYMENT_SUMMARY); updateInputBuffer(""); closeAgeConfirmation(); }
-    const verified = draft.ageVerifications.filter((item) => item.result === "passed" && (item.method === "appearance" || item.method === "id_visual")).reduce<0 | 18 | 20>((maximum, item) => Math.max(maximum, item.minimumAge) as 0 | 18 | 20, 0);
-    setAgeVerified(verified > 0); setAgeVerifiedMinimum(verified);
   };
   const localBusinessDate = () => { const date = new Date(); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; };
   const refreshLifecycle = async () => {
@@ -325,9 +319,9 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
         if (businessCloseRequestRef.current === request) businessCloseRequestRef.current = null;
       });
   };
-  const runDraftMutation = (operation: (draft: CheckoutDraft) => Promise<CheckoutDraft>): Promise<CheckoutDraft | null> => {
+  const runDraftMutation = (operation: (draft: CheckoutDraft) => Promise<CheckoutDraft | null>): Promise<CheckoutDraft | null> => {
     if (draftRef.current?.state === "completed") { showOperationError("この取引は会計済みです。対象の操作はできません。"); return Promise.resolve(null); }
-    const run = draftMutationQueueRef.current.then(async () => { const current = await openDraft(); const next = await operation(current); applyDraft(next); return next; });
+    const run = draftMutationQueueRef.current.then(async () => { const current = await openDraft(); const next = await operation(current); if (next) applyDraft(next); return next; });
     draftMutationQueueRef.current = run.catch(() => undefined);
     return run.catch((error) => { showSystemError(errorMessage(error), error); return null; });
   };
@@ -374,7 +368,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   }), [speech, registerId, customerDisplayAvailable]);
   const startNextTransaction = async (): Promise<boolean> => {
     if (!checkoutLocked && draftRef.current?.state !== "completed") return true;
-    setCart([]); draftRef.current = null; setServerDraft(null); setAuthoritativeTotal(0); setProjectedDiscounts([]); setRecentAddedProducts([]); setLastAddedShortcut(null); setPaymentFinished(false); setCompletedPaymentLabel("現金"); setCompletedPaymentSummary(EMPTY_PAYMENT_SUMMARY); setReceived(0); updateInputBuffer(""); setAgeVerified(false); setAgeVerifiedMinimum(0); setAgeFlowState("idle"); setAgeConfirmationRequest(null); setAgeOnlyCheck(null);
+    setCart([]); draftRef.current = null; setServerDraft(null); setAuthoritativeTotal(0); setProjectedDiscounts([]); setRecentAddedProducts([]); setLastAddedShortcut(null); setPaymentFinished(false); setCompletedPaymentLabel("現金"); setCompletedPaymentSummary(EMPTY_PAYMENT_SUMMARY); setReceived(0); updateInputBuffer(""); closeAgeConfirmation();
     try { await openDraft(); return true; } catch (error) { showSystemError(errorMessage(error), error); return false; }
   };
   const clearFinishedTransaction = () => { setCancelFeedback(null); void startNextTransaction(); };
@@ -848,7 +842,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     if (!draft || !pending || draft.state === "completed") return false;
     if (ageProduct || ageOnlyCheck) return true;
     const label = activeCart.find((line) => (ageRequirement(line.product) ?? 0) >= pending)?.product.name ?? "年齢確認が必要な商品";
-    setAgeOnlyCheck({ draftId: draft.draftId, minimumAge: pending, label });
+    setAgeOnlyCheck({ minimumAge: pending, label });
     setAgeFlowState("customer_pending");
     setAgeConfirmationRequest(null);
     const pendingRequest = checkoutApi.createAgeConfirmationRequest(registerId, draft.draftId, pending)
@@ -865,35 +859,54 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
         }
         return null;
       });
-    staffAgeRequestRef.current = { id: pendingRequest, confirming: false };
+    staffAgeRequestRef.current = { id: pendingRequest, confirming: false, draftId: draft.draftId };
     return true;
   };
-  const addProduct = (product: ProductDefinition, quantity = 1, announce = true, ageCheckBypass = false, startedNextTransaction = false) => {
-    setCancelFeedback(null);
-    if ((checkoutLocked || draftRef.current?.state === "completed") && !startedNextTransaction) { void startNextTransaction().then((ready) => { if (ready) addProduct(product, quantity, announce, ageCheckBypass, true); }); return; }
-    if (product.saleState !== "on_sale") return showOperationError("この商品は販売停止中のため登録できません。");
+  const requiredAgeForAddition = (draft: CheckoutDraft, product: ProductDefinition): 18 | 20 | null => {
     const requiredAge = ageRequirement(product);
-    if (!ageCheckBypass && requiredAge && (!ageVerified || ageVerifiedMinimum < requiredAge)) {
-      setAgeProduct(product); setAgeFlowState("customer_pending"); setAgeConfirmationRequest(null);
-      const pendingRequest = openDraft()
-        .then((draft) => checkoutApi.createAgeConfirmationRequest(registerId, draft.draftId, requiredAge))
-        .then(({ requestId }) => {
-          if (staffAgeRequestRef.current?.id === pendingRequest) speakAgeCheckRequired(routedSpeech);
-          return requestId;
-        })
-        .catch((error) => {
-          if (staffAgeRequestRef.current?.id === pendingRequest) {
-            staffAgeRequestRef.current = null;
-            setAgeProduct(null);
-            setAgeFlowState("idle");
-            showSystemError(errorMessage(error), error);
-          }
-          return null;
-        });
-      staffAgeRequestRef.current = { id: pendingRequest, confirming: false, quantity };
-      return;
-    }
-    void runDraftMutation((draft) => checkoutApi.addLine(draft.draftId, draft.version, product.productCode, quantity)).then((next) => { if (!next) return; const line = [...next.lines].reverse().find((candidate) => candidate.productCode === product.productCode && candidate.status === "active"); setRecentAddedProducts((current) => [{ id: Date.now(), product, quantity }, ...current].slice(0, 6)); setLastAddedShortcut(line ? { lineId: line.lineId, eligible: true } : null); playOperationSound("register", audioSettings.tapVolume); highlightLine(product.productCode, "active", "add"); if (announce) speakProductPrice(routedSpeech, formatJapaneseYenSpeech(product.priceInclTax)); });
+    if (!requiredAge) return null;
+    const latest = draft.ageVerifications.filter((item) =>
+      item.minimumAge >= requiredAge && item.confirmerId && (item.method === "appearance" || item.method === "id_visual")).at(-1);
+    return latest?.result === "passed" ? null : requiredAge;
+  };
+  const requestAgeForProduct = (draft: CheckoutDraft, product: ProductDefinition, requiredAge: 18 | 20, quantity: number) => {
+    if (staffAgeRequestRef.current) return;
+    setAgeProduct(product); setAgeFlowState("customer_pending"); setAgeConfirmationRequest(null);
+    const pendingRequest = checkoutApi.createAgeConfirmationRequest(registerId, draft.draftId, requiredAge)
+      .then(({ requestId }) => {
+        if (staffAgeRequestRef.current?.id === pendingRequest) speakAgeCheckRequired(routedSpeech);
+        return requestId;
+      })
+      .catch((error) => {
+        if (staffAgeRequestRef.current?.id === pendingRequest) {
+          staffAgeRequestRef.current = null;
+          setAgeProduct(null);
+          setAgeFlowState("idle");
+          showSystemError(errorMessage(error), error);
+        }
+        return null;
+      });
+    staffAgeRequestRef.current = { id: pendingRequest, confirming: false, draftId: draft.draftId, quantity };
+  };
+  const addProduct = async (product: ProductDefinition, quantity = 1) => {
+    setCancelFeedback(null);
+    if (!(await startNextTransaction())) return;
+    if (product.saleState !== "on_sale") return showOperationError("この商品は販売停止中のため登録できません。");
+    const next = await runDraftMutation(async (draft) => {
+      const requiredAge = requiredAgeForAddition(draft, product);
+      if (requiredAge) {
+        requestAgeForProduct(draft, product, requiredAge, quantity);
+        return null;
+      }
+      return checkoutApi.addLine(draft.draftId, draft.version, product.productCode, quantity);
+    });
+    if (!next) return;
+    const line = [...next.lines].reverse().find((candidate) => candidate.productCode === product.productCode && candidate.status === "active");
+    setRecentAddedProducts((current) => [{ id: Date.now(), product, quantity }, ...current].slice(0, 6));
+    setLastAddedShortcut(line ? { lineId: line.lineId, eligible: true } : null);
+    playOperationSound("register", audioSettings.tapVolume);
+    highlightLine(product.productCode, "active", "add");
+    speakProductPrice(routedSpeech, formatJapaneseYenSpeech(product.priceInclTax));
   };
   const submitUnknownProduct = () => {
     if (!pendingUnknownProduct) return;
@@ -954,15 +967,36 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     if (parsed.kind === "unknown") return showOperationError(parsed.error ?? "対応していないバーコードです。");
     showOperationError("商品コードが見つかりません。商品マスタへ登録してください。");
   };
-  const addQuick = (quick: QuickEntry, startedNextTransaction = false) => {
+  const addQuick = async (quick: QuickEntry) => {
     setCancelFeedback(null);
-    if ((checkoutLocked || draftRef.current?.state === "completed") && !startedNextTransaction) { void startNextTransaction().then((ready) => { if (ready) addQuick(quick, true); }); return; }
+    if (!(await startNextTransaction())) return;
     const components = quick.productCode ? [{ productCode: quick.productCode, quantity: quick.quantity ?? 1 }] : (quick.components ?? []);
-    const restricted = components.map((component) => catalog.products.find((item) => item.productCode === component.productCode)).find((product) => product && isAgeRestricted(product) && (!ageVerified || ageVerifiedMinimum < (ageRequirement(product) ?? 20)));
-    if (restricted) { addProduct(restricted, components.find((component) => component.productCode === restricted.productCode)?.quantity ?? 1, false, false, startedNextTransaction); return; }
+    const next = await runDraftMutation(async (draft) => {
+      for (const component of components) {
+        const product = catalog.products.find((item) => item.productCode === component.productCode);
+        if (!product) continue;
+        const requiredAge = requiredAgeForAddition(draft, product);
+        if (!requiredAge) continue;
+        if (product.saleState !== "on_sale") {
+          showOperationError("この商品は販売停止中のため登録できません。");
+        } else {
+          requestAgeForProduct(draft, product, requiredAge, component.quantity);
+        }
+        return null;
+      }
+      return quick.components
+        ? checkoutApi.addBundle(draft.draftId, draft.version, quick.id)
+        : checkoutApi.addLine(draft.draftId, draft.version, quick.productCode!, quick.quantity ?? 1);
+    });
+    if (!next) return;
     const addedTotal = components.reduce((sum, component) => sum + (catalog.products.find((product) => product.productCode === component.productCode)?.priceInclTax ?? 0) * component.quantity, 0);
-    const operation = quick.components ? (draft: CheckoutDraft) => checkoutApi.addBundle(draft.draftId, draft.version, quick.id) : (draft: CheckoutDraft) => checkoutApi.addLine(draft.draftId, draft.version, quick.productCode!, quick.quantity ?? 1);
-     void runDraftMutation(operation).then((next) => { if (!next) return; setLastAddedShortcut(null); const line = [...next.lines].reverse().find((candidate) => candidate.status === "active"); if (line) highlightLine(line.productCode, "active", "add"); if (addedTotal > 0) { playOperationSound("register", audioSettings.tapVolume); speakProductPrice(routedSpeech, formatJapaneseYenSpeech(addedTotal)); } });
+    setLastAddedShortcut(null);
+    const line = [...next.lines].reverse().find((candidate) => candidate.status === "active");
+    if (line) highlightLine(line.productCode, "active", "add");
+    if (addedTotal > 0) {
+      playOperationSound("register", audioSettings.tapVolume);
+      speakProductPrice(routedSpeech, formatJapaneseYenSpeech(addedTotal));
+    }
   };
   const setQuantity = (lineIndex: number) => { if (checkoutLocked || draftRef.current?.state === "completed") return showOperationError("この取引は会計済みです。数量は変更できません。"); const line = cart[lineIndex]; if (!line?.lineId) return; setQuantityInput(String(line.quantity)); setQuantityEditLine(line); };
   const signOut = () => { if (activeCart.length > 0) return showOperationError("登録中の商品があるため責任者を解除できません。登録を完了または中止してください。"); void checkoutApi.signOut().catch(() => undefined).finally(() => { businessClosedRef.current = false; setShowBusinessMenu(false); setResponsibleNumber(""); setSignedInResponsibleNumber("---"); setSignedInUser("---"); setAuthActor(null); setBusinessSession(null); setRegisterState(null); setShowSignIn(true); }); };
@@ -1021,45 +1055,35 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   };
   const confirmAge = async () => {
     if (checkoutLocked || draftRef.current?.state === "completed") return showOperationError("この取引は会計済みです。年齢確認は変更できません。");
-    const onlyCheck = ageOnlyCheck;
-    if (onlyCheck) {
-      // 明細は追加済みのため、確認結果だけを対象の下書きへ記録する（F-076）。
-      const pendingRequest = staffAgeRequestRef.current;
-      if (!pendingRequest || pendingRequest.confirming) return;
-      pendingRequest.confirming = true;
-      if (!(await pendingRequest.id) || staffAgeRequestRef.current !== pendingRequest) return;
-      if (draftRef.current?.draftId !== onlyCheck.draftId) {
-        pendingRequest.confirming = false;
-        closeAgeConfirmation();
-        return showOperationError("会計が切り替わったため、年齢確認を記録しませんでした。現在の会計で再度確認してください。");
-      }
-      const next = await runDraftMutation((draft) => {
-        if (draft.draftId !== onlyCheck.draftId) throw new Error("会計が切り替わっているため、年齢確認を記録できませんでした");
-        return checkoutApi.addAgeVerification(draft.draftId, draft.version, { minimumAge: onlyCheck.minimumAge, method: "id_visual", result: "passed", confirmerId: signedInResponsibleNumber, terminalId: registerId });
-      });
-      if (!next) { pendingRequest.confirming = false; return; }
-      if (staffAgeRequestRef.current === pendingRequest) closeAgeConfirmation();
-      setAgeVerified(true);
-      setAgeVerifiedMinimum(onlyCheck.minimumAge);
-      return;
-    }
     const product = ageProduct;
+    const minimumAge = product ? ageRequirement(product) : ageOnlyCheck?.minimumAge;
     const pendingRequest = staffAgeRequestRef.current;
-    if (!product || !pendingRequest || pendingRequest.confirming) return;
+    if (!minimumAge || !pendingRequest || pendingRequest.confirming) return;
     pendingRequest.confirming = true;
     if (!(await pendingRequest.id) || staffAgeRequestRef.current !== pendingRequest) return;
-    const verifiedMinimum = ageRequirement(product) ?? 20;
-    // 年齢確認待ちの間に保持した設定数量で登録する（F-084。確認前は 1 に固定されていた）。
+    const reportDraftSwitch = () => {
+      closeAgeConfirmation();
+      showOperationError("会計が切り替わったため、年齢確認を記録しませんでした。現在の会計で再度確認してください。");
+    };
+    const current = draftRef.current;
+    if (current?.draftId !== pendingRequest.draftId || !isActiveDraft(current.state)) return reportDraftSwitch();
+
+    // 年齢確認待ちの間に保持した設定数量で登録する（F-084）。
     const quantity = pendingRequest.quantity ?? 1;
     const next = await runDraftMutation(async (draft) => {
-      const verified = await checkoutApi.addAgeVerification(draft.draftId, draft.version, { minimumAge: verifiedMinimum, method: "id_visual", result: "passed", confirmerId: signedInResponsibleNumber, terminalId: registerId });
-      return checkoutApi.addLine(verified.draftId, verified.version, product.productCode, quantity);
+      if (staffAgeRequestRef.current !== pendingRequest) return null;
+      if (draft.draftId !== pendingRequest.draftId) {
+        reportDraftSwitch();
+        return null;
+      }
+      const verified = await checkoutApi.addAgeVerification(draft.draftId, draft.version, { minimumAge, method: "id_visual", result: "passed", confirmerId: signedInResponsibleNumber, terminalId: registerId });
+      // 取り置き受取等は明細が追加済みなので確認結果だけ記録する（F-076）。
+      return product ? checkoutApi.addLine(verified.draftId, verified.version, product.productCode, quantity) : verified;
     });
     if (!next) { pendingRequest.confirming = false; return; }
-    const line = [...next.lines].reverse().find((candidate) => candidate.productCode === product.productCode && candidate.status === "active");
     if (staffAgeRequestRef.current === pendingRequest) closeAgeConfirmation();
-    setAgeVerified(true);
-    setAgeVerifiedMinimum(verifiedMinimum);
+    if (!product) return;
+    const line = [...next.lines].reverse().find((candidate) => candidate.productCode === product.productCode && candidate.status === "active");
     setLastAddedShortcut(line ? { lineId: line.lineId, eligible: true } : null);
     playOperationSound("register", audioSettings.tapVolume);
     if (line) highlightLine(line.productCode, "active", "add");

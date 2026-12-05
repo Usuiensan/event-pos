@@ -143,7 +143,8 @@ function paymentFromRow(row: Record<string, unknown>): DraftPaymentDto {
 }
 
 function readAgeVerifications(db: PosDatabase, draftId: string): DraftAgeVerificationDto[] {
-  const rows = db.prepare("SELECT * FROM draft_age_verifications WHERE draft_id = ? ORDER BY verified_at").all(draftId) as Array<Record<string, unknown>>;
+  // レジの商品追加でも確定時と同じ登録順で最後の確認を選ぶ。
+  const rows = db.prepare("SELECT * FROM draft_age_verifications WHERE draft_id = ? ORDER BY rowid").all(draftId) as Array<Record<string, unknown>>;
   return rows.map((row) => ({ verificationId: String(row.verification_id), minimumAge: Number(row.minimum_age) as 18 | 20, method: row.method as DraftAgeVerificationDto["method"], result: row.result as DraftAgeVerificationDto["result"], ...(row.confirmer_id ? { confirmerId: String(row.confirmer_id) } : {}), terminalId: String(row.terminal_id), verifiedAt: String(row.verified_at) }));
 }
 
