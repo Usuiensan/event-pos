@@ -72,6 +72,12 @@ async function setup(responsibleNumber: string, products: ProductDefinition[] = 
   };
   vi.stubGlobal("document", { getElementById: () => ({}) });
   vi.stubGlobal("window", { location: { search: "?register=1&role=staff", port: "" }, setInterval: vi.fn(), clearInterval: vi.fn() });
+  const tabStorage = new Map<string, string>();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (key: string) => tabStorage.get(key) ?? null,
+    setItem: (key: string, value: string) => tabStorage.set(key, value),
+    removeItem: (key: string) => tabStorage.delete(key),
+  });
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
   const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: catalog });
   expect(saved.statusCode, saved.body).toBe(200);

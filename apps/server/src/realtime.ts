@@ -119,20 +119,64 @@ function currentAgeRequest(db: PosDatabase, registerId: string, eventId: string)
     ) ORDER BY rowid DESC LIMIT 1`).get(registerId, registerId, eventId);
 }
 
-function createAgeRequest(db: PosDatabase, registerId: string, draftId: string, minimumAge: 18 | 20): Record<string, unknown> {
+type AgeRequestScope = { eventId: string; cashSessionId: string; draftId: string };
+type AgeRequestInput = Partial<AgeRequestScope> & { requestId?: string; minimumAge?: 18 | 20 };
+
+function createAgeRequest(db: PosDatabase, registerId: string, input: AgeRequestInput): Record<string, unknown> {
+  const { draftId = "", minimumAge = 20, requestId, eventId, cashSessionId } = input;
   return immediate(db, () => {
     const scope = db.prepare("SELECT event_id,cash_session_id FROM sale_drafts WHERE draft_id=? AND register_id=?")
       .get(draftId, registerId) as { event_id: string; cash_session_id: string | null } | undefined;
     const draft = scope && getRegisterSaleDraft(db, registerId, scope.event_id);
     if (!scope || !draft || draft.draftId !== draftId || !["editing", "payment"].includes(draft.state)) throw new CheckoutError(409, "DRAFT_NOT_EDITABLE", "年齢確認を要求できる販売ドラフトがありません");
     if (![18, 20].includes(minimumAge)) throw new CheckoutError(400, "INVALID_AGE_REQUIREMENT", "年齢確認条件が不正です");
+    if (requestId !== undefined) {
+      if (typeof requestId !== "string" || !requestId || eventId !== scope.event_id || cashSessionId !== scope.cash_session_id) {
+        throw new CheckoutError(400, "INVALID_AGE_CONFIRMATION", "年齢確認要求の対象が不正です");
+      }
+      const prior = db.prepare(`SELECT ${ageRequestColumns} FROM age_confirmation_requests
+        WHERE request_id=? AND register_id=? AND draft_id=? AND minimum_age=?`).get(requestId, registerId, draftId, minimumAge);
+      if (prior) return prior;
+      if (db.prepare("SELECT 1 FROM age_confirmation_cancellations WHERE draft_id=? AND request_id=?").get(draftId, requestId)) {
+        throw new CheckoutError(409, "AGE_CONFIRMATION_NOT_PENDING", "年齢確認要求は取り消されています");
+      }
+    }
     const now = new Date().toISOString();
     db.prepare(`UPDATE age_confirmation_requests SET state='canceled',responded_at=?
       WHERE register_id=? AND state IN ('requested','acknowledged') AND draft_id IN (
         SELECT draft_id FROM sale_drafts WHERE register_id=? AND event_id=? AND cash_session_id=?
       )`).run(now, registerId, registerId, scope.event_id, scope.cash_session_id);
     return db.prepare(`INSERT INTO age_confirmation_requests (request_id,register_id,draft_id,minimum_age,state,requested_at)
-      VALUES (?,?,?,?,'requested',?) RETURNING ${ageRequestColumns}`).get(uuidV7(), registerId, draftId, minimumAge, now)!;
+      VALUES (?,?,?,?,'requested',?) RETURNING ${ageRequestColumns}`).get(requestId ?? uuidV7(), registerId, draftId, minimumAge, now)!;
+  });
+}
+
+function cancelAgeRequest(db: PosDatabase, registerId: string, requestId: string, scope: Partial<AgeRequestScope>): void {
+  immediate(db, () => {
+    const { draftId, eventId, cashSessionId } = scope;
+    if (draftId === undefined && eventId === undefined && cashSessionId === undefined) {
+      // 作成応答の要求IDで取消を行う既存の明示操作。
+      db.prepare(`UPDATE age_confirmation_requests SET state='canceled',responded_at=?
+        WHERE request_id=? AND register_id=? AND state IN ('requested','acknowledged')`)
+        .run(new Date().toISOString(), requestId, registerId);
+      return;
+    }
+    if (typeof draftId !== "string" || typeof eventId !== "string" || typeof cashSessionId !== "string" || !draftId || !eventId || !cashSessionId) {
+      throw new CheckoutError(400, "INVALID_AGE_CONFIRMATION", "年齢確認要求の対象が不正です");
+    }
+    if (!db.prepare("SELECT 1 FROM sale_drafts WHERE draft_id=? AND register_id=? AND event_id=? AND cash_session_id=?")
+      .get(draftId, registerId, eventId, cashSessionId)) return;
+    const existing = db.prepare("SELECT state FROM age_confirmation_requests WHERE request_id=? AND register_id=? AND draft_id=?")
+      .get(requestId, registerId, draftId);
+    if (!existing) {
+      // 作成より先に届いた取消は、顧客画面に出る要求とは別に記録する。
+      db.prepare("INSERT INTO age_confirmation_cancellations (draft_id,request_id) VALUES (?,?) ON CONFLICT DO NOTHING")
+        .run(draftId, requestId);
+      return;
+    }
+    db.prepare(`UPDATE age_confirmation_requests SET state='canceled',responded_at=?
+      WHERE request_id=? AND register_id=? AND draft_id=? AND state IN ('requested','acknowledged')`)
+      .run(new Date().toISOString(), requestId, registerId, draftId);
   });
 }
 
@@ -217,18 +261,21 @@ export function registerRealtimeRoutes(app: FastifyInstance, database: PosDataba
     return reply.code(204).send();
   });
 
-  app.post<{ Params: { registerId: string }; Body: { draftId?: string; minimumAge?: 18 | 20 } }>("/api/v1/registers/:registerId/age-confirmation-requests", async (request, reply) => {
+  app.post<{ Params: { registerId: string }; Body: AgeRequestInput }>("/api/v1/registers/:registerId/age-confirmation-requests", async (request, reply) => {
     try {
-      const ageRequest = createAgeRequest(database, request.params.registerId, request.body?.draftId ?? "", request.body?.minimumAge ?? 20);
+      const ageRequest = createAgeRequest(database, request.params.registerId, request.body ?? {});
       hub.notify({ type: "age-confirmation.changed", registerId: request.params.registerId, requestId: String(ageRequest.requestId) });
       return reply.code(201).send(ageRequest);
     } catch (error) { return sendError(reply, error); }
   });
 
-  app.delete<{ Params: { registerId: string; requestId: string } }>("/api/v1/registers/:registerId/age-confirmation-requests/:requestId", async (request, reply) => {
-    database.prepare("UPDATE age_confirmation_requests SET state='canceled',responded_at=? WHERE request_id=? AND register_id=? AND state IN ('requested','acknowledged')").run(new Date().toISOString(), request.params.requestId, request.params.registerId);
-    hub.notify({ type: "age-confirmation.changed", registerId: request.params.registerId, requestId: request.params.requestId });
-    return reply.code(204).send();
+  app.delete<{ Params: { registerId: string; requestId: string }; Querystring: Partial<AgeRequestScope> }>("/api/v1/registers/:registerId/age-confirmation-requests/:requestId", async (request, reply) => {
+    try {
+      const { registerId, requestId } = request.params;
+      cancelAgeRequest(database, registerId, requestId, request.query);
+      hub.notify({ type: "age-confirmation.changed", registerId, requestId });
+      return reply.code(204).send();
+    } catch (error) { return sendError(reply, error); }
   });
 
   app.post<{ Params: { terminalId: string }; Body: { registerId?: string; requestId?: string; response?: "yes" } }>("/api/v1/customer-displays/:terminalId/age-confirmations", async (request, reply) => {
