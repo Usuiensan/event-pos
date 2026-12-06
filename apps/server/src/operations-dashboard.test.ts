@@ -422,4 +422,99 @@ describe("責任者運用ダッシュボード", () => {
     }
     expect(registersOf(after)).toEqual([{ registerId: "register-1", connected: false }, { registerId: "register-2", connected: false }]);
   });
+
+  // F-173: 取り置き票の初回印刷を取り消して再印刷が完了しても、印刷要確認が残る欠陥の回帰テスト。
+  it("取り置き票の取消後に再印刷が完了すれば印刷要確認が消える（F-173）", async () => {
+    let paperOut = true;
+    const printerHost: PrinterHost = {
+      async accept(job) {
+        if (job.documentType === "hold_ticket" && paperOut) throw new PrinterHostFailure({ code: "PAPER_OUT", message: "用紙切れ", acceptedBytes: 0, notSentProven: true, retryable: false, deviceFault: true });
+        return { jobId: job.jobId, bytesSha256: job.bytesSha256!, payloadLength: job.expectedBytesLength!, acceptedBytes: job.expectedBytesLength!, completionEvidence: "transport_accepted", duplicate: false };
+      },
+    };
+    const db = openDatabase(); const app = buildApp({ database: db, printerHost }); apps.push(app);
+    const eventId = "dashboard-hold-cancel-reprint";
+    const businessDate = "2026-08-03";
+    const registerId = "register-1";
+    const productCode = "00000001";
+    const headers = { "x-pos-role": "manager", "x-pos-actor-id": "002" };
+    const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: {
+      eventId, products: [{ productCode, name: "予約商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } }], quickEntries: [], staffMembers: [],
+    } });
+    expect(saved.statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, registerId);
+    const hold = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId, registerId, terminalId: registerId, lines: [{ productCode, quantity: 1 }] } });
+    expect(hold.statusCode).toBe(201);
+    const { holdId, printJobId } = hold.json();
+    const waitJob = async (jobId: string, state: string) => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const job = await app.inject({ method: "GET", url: `/api/v1/print-jobs/${jobId}` });
+        if (job.json().state === state) return job.json();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`印刷ジョブが ${state} になりませんでした`);
+    };
+    const dashboard = async () => {
+      const response = await app.inject({ method: "GET", url: `/api/v1/operations/dashboard?eventId=${eventId}&businessDate=${businessDate}`, headers });
+      expect(response.statusCode).toBe(200);
+      return response.json();
+    };
+    await waitJob(printJobId, "retry_wait");
+    // 用紙切れで停止中は printAttention=1
+    let data = await dashboard();
+    expect(data.holds.confirmationRequired.find((item: { holdId: string }) => item.holdId === holdId)?.printAttention).toBe(1);
+    expect(data.holds.closingBlockers.find((item: { holdId: string }) => item.holdId === holdId)).toBeDefined();
+
+    const canceled = await app.inject({ method: "POST", url: `/api/v1/print-jobs/${printJobId}/cancel`, headers });
+    expect(canceled.statusCode).toBe(200);
+    expect(canceled.json()).toMatchObject({ state: "canceled", deliveryCertainty: "not_sent" });
+    paperOut = false;
+    const reprint = await app.inject({ method: "POST", url: `/api/v1/holds/${holdId}/reprint`, headers, payload: { reason: "用紙補充後の再印刷", terminalId: registerId } });
+    expect(reprint.statusCode).toBe(201);
+    const reprinted = await waitJob(reprint.json().printJobId, "completed");
+    expect(reprinted).toMatchObject({ kind: "reprint", deliveryCertainty: "accepted" });
+    // 再印刷の完了後は印刷要確認が消える。不足・繰越がない取り置きは要確認一覧から消え、
+    // active の間は閉局阻害一覧に残る。
+    data = await dashboard();
+    expect(data.printJobs).toMatchObject({ pending: 0, failed: 0, unknown: 0 });
+    expect(data.holds.confirmationRequired.find((item: { holdId: string }) => item.holdId === holdId)).toBeUndefined();
+    const blocker = data.holds.closingBlockers.find((item: { holdId: string }) => item.holdId === holdId);
+    expect(blocker).toBeDefined();
+    expect(blocker.printAttention).toBe(0);
+    expect(blocker.shortage).toBe(0);
+  });
+
+  it("結果不明の取り置き票は要確認一覧に残る（F-173）", async () => {
+    const printerHost: PrinterHost = {
+      async accept(job) {
+        return { jobId: job.jobId, bytesSha256: job.bytesSha256!, payloadLength: job.expectedBytesLength!, acceptedBytes: job.expectedBytesLength!, completionEvidence: "transport_accepted", duplicate: false };
+      },
+    };
+    const db = openDatabase(); const app = buildApp({ database: db, printerHost }); apps.push(app);
+    const eventId = "dashboard-hold-unknown-print";
+    const businessDate = "2026-08-03";
+    const registerId = "register-1";
+    const productCode = "00000001";
+    const headers = { "x-pos-role": "manager", "x-pos-actor-id": "002" };
+    const saved = await app.inject({ method: "PUT", url: `/api/v1/events/${eventId}/catalog`, payload: {
+      eventId, products: [{ productCode, name: "予約商品", priceInclTax: 500, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } }], quickEntries: [], staffMembers: [],
+    } });
+    expect(saved.statusCode).toBe(200);
+    await openRegisterForTest(app, eventId, businessDate, registerId);
+    const hold = await app.inject({ method: "POST", url: "/api/v1/holds", payload: { eventId, registerId, terminalId: registerId, lines: [{ productCode, quantity: 1 }] } });
+    expect(hold.statusCode).toBe(201);
+    const { holdId, printJobId } = hold.json();
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const job = await app.inject({ method: "GET", url: `/api/v1/print-jobs/${printJobId}` });
+      if (job.json().state === "completed") break;
+      if (attempt === 99) throw new Error("印刷ジョブが completed になりませんでした");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    db.prepare("UPDATE print_jobs SET delivery_certainty='unknown' WHERE job_id=?").run(printJobId);
+    const dashboard = await app.inject({ method: "GET", url: `/api/v1/operations/dashboard?eventId=${eventId}&businessDate=${businessDate}`, headers });
+    expect(dashboard.statusCode).toBe(200);
+    const entry = dashboard.json().holds.confirmationRequired.find((item: { holdId: string }) => item.holdId === holdId);
+    expect(entry).toBeDefined();
+    expect(entry.printAttention).toBe(1);
+  });
 });
