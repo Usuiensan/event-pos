@@ -46,8 +46,16 @@ describe("LinuxRawTransport", () => {
     });
   });
 
-  it("converts status probe errors to unknown", async () => {
-    const transport = new LinuxRawTransport("unused", async () => { throw new Error("probe failed"); });
+  it("状態確認でデバイスが見つからなければ未接続を返す", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "event-pos-printer-")); dirs.push(dir);
+    const transport = new LinuxRawTransport(join(dir, "missing-device"));
+    expect(await transport.getStatus()).toMatchObject({ reachable: { support: "supported", value: false } });
+  });
+
+  it("状態確認で権限エラーが出たら状態不明を返す", async () => {
+    const transport = new LinuxRawTransport("unused", async () => {
+      throw Object.assign(new Error("デバイスを開く権限がありません"), { code: "EACCES" });
+    });
     expect(await transport.getStatus()).toMatchObject({ reachable: { support: "unknown" }, online: { support: "unknown" } });
   });
 
