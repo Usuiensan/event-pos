@@ -182,6 +182,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
     }
   });
   app.get<{ Params: { sessionId: string }; Querystring: { differenceYen?: string; limit?: string; from?: string; to?: string; occurredAt?: string; actorId?: string; terminalId?: string; type?: "sale" | "return" | "pay_in" | "pay_out" } }>("/api/v1/cash-sessions/:sessionId/journal-candidates", async (request, reply) => {
+    // F-176: 現金移動候補の検索は confirm と同じく manager 認証を先に行う（監査書き込みも認証後）。
+    const auth = cashAuth(options.database, request, "manager", options.requireAuth ?? options.requireCashAuth ?? false); if (!auth.ok) return reply.code(auth.status).send({ error: auth.error });
     const differenceYen = Number(request.query.differenceYen);
     if (!Number.isSafeInteger(differenceYen) || differenceYen === 0) return reply.code(400).send({ error: "difference_required" });
     try {

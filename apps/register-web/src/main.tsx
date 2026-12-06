@@ -580,7 +580,6 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
       setCart(projection.lines.map((line) => ({ lineId: line.lineId, product: productForLine({ ...line, priceInclTax: line.unitPriceYen, taxRate: line.taxCategory.endsWith("_8") ? 8 : line.taxCategory.endsWith("_10") ? 10 : 0 }), quantity: line.quantity })));
       setAuthoritativeTotal(projection.totals.totalYen); setProjectedDiscounts(projection.discounts); setPaymentFinished(projection.payment.state === "completed"); setShowPayment(projection.payment.state === "entered"); setReceived(projection.payment.tenderedYen ?? 0); setCompletedPaymentSummary(paymentSummaryFromTotals(projection.payment.tenderedYen, projection.payment.changeYen));
       const kind = projection.payment.kinds[0]; if (kind) setCompletedPaymentLabel(({ cash: "現金", credit: "クレジット", accounts_receivable: "売掛", no_charge: "無配" } as const)[kind]);
-      if (projection.transactionId) void checkoutApi.getTransaction(projection.transactionId).catch(() => undefined);
     };
     const refresh = () => { void checkoutApi.getCustomerProjection(registerId, terminalId, catalog.eventId).then((projection) => { setServerOnline(true); applyProjection(projection); }).catch(() => setServerOnline(false)); };
     // 顧客表示の version はイベント・現金セッション単位で数え直されるため、対象が変わったら比較基準をリセットする（F-080）。

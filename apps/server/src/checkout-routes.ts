@@ -212,6 +212,9 @@ export function registerCheckoutRoutes(app: FastifyInstance, options: CheckoutRo
   });
 
   app.get<{ Params: { transactionId: string } }>("/api/v1/transactions/:transactionId", async (request, reply) => {
+    // F-176: 取引スナップショットは店員向け読み取りのため operator 認証を要する。
+    try { requireAuthActor(options.database, request, "operator", options.authRequired ?? false); }
+    catch (error) { return sendError(reply, error); }
     const transaction = getTransactionSnapshot(options.database, request.params.transactionId);
     if (!transaction) return sendError(reply, new CheckoutError(404, "TRANSACTION_NOT_FOUND", "取引が見つかりません"));
     reply.header("etag", `"transaction:${request.params.transactionId}"`).header("cache-control", "no-store");
