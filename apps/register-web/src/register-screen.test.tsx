@@ -199,6 +199,91 @@ it("定期刊行物のスキャン後はレジの明細・値引きと確定後�
   }
 }, 15_000);
 
+it("別端末から呼び戻した保留会計を再読込せず表示し、ローカルの呼戻しからも商品を追加できる（F-171・F-012・F-013）", async () => {
+  const first = { productCode: "00000001", name: "確認用商品A", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" } satisfies ProductDefinition;
+  const second = { ...first, productCode: "00000002", name: "確認用商品B", priceInclTax: 150 };
+  const { app, actor, catalog, businessSession, cashSession, appNode, headers } = await setup("002", [first, second]);
+  const { eventId } = catalog;
+  const registerId = "register-1";
+  const openDraft = () => checkoutApi.createDraft(registerId, {
+    eventId, businessDate: businessSession.businessDate, staffId: actor.responsibleNumber, terminalId: registerId,
+  });
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const response = await app.inject({
+      url, method: init?.method === "POST" ? "POST" : "GET",
+      headers: { ...Object.fromEntries(new Headers(init?.headers)), ...headers },
+      ...(typeof init?.body === "string" ? { payload: init.body } : {}),
+    });
+    return new Response(response.body, { status: response.statusCode });
+  });
+  Object.assign(window, { requestAnimationFrame: vi.fn(), setTimeout: vi.fn() });
+  const elements = () => allElements(renderApp(appNode));
+  const cartItems = () => elements().filter(({ props }) => props.className === "mini-cart-item-name")
+    .map(({ props }) => allElements(props.children as ReactNode).find(({ type }) => type === "strong")?.props.children);
+  const total = () => allElements(elements().find(({ props }) => props.className === "checkout-total-main")?.props.children as ReactNode)
+    .find(({ type }) => type === "strong")?.props.children;
+  const click = (button: { props: Record<string, unknown> }) => (button.props.onClick as () => void)();
+  const button = (label: string) => findButton(renderApp(appNode), label);
+  let stop: void | (() => void) = undefined;
+  try {
+    const now = Date.now();
+    vi.setSystemTime(now - 2_000);
+    const draftA = await openDraft();
+    const lineA = await checkoutApi.addLine(draftA.draftId, draftA.version, first.productCode);
+    const parkedA = await checkoutApi.parkDraft(lineA.draftId, lineA.version, registerId);
+    vi.setSystemTime(now - 1_000);
+    const draftB = await openDraft();
+    const lineB = await checkoutApi.addLine(draftB.draftId, draftB.version, second.productCode);
+    vi.useRealTimers();
+
+    renderApp(appNode, baseSeeds(actor, catalog, businessSession, cashSession));
+    stop = hooks.layouts.find(({ deps }) => deps?.[0] === actor && deps.includes(cashSession.session_id))!.run();
+    const [poll] = vi.mocked(window.setInterval).mock.calls[0]!;
+    await vi.waitFor(() => expect(cartItems()).toEqual([second.name]));
+    const parkedB = await checkoutApi.parkDraft(lineB.draftId, lineB.version, registerId);
+    (poll as () => void)();
+    await vi.waitFor(() => expect(cartItems()).toEqual([]));
+    expect(total()).toEqual(["0", "円"]);
+
+    const resumed = await checkoutApi.resumeParkedDraft(registerId, parkedA.parkReference, "register-1-secondary", eventId);
+    (poll as () => void)();
+    await vi.waitFor(() => expect(cartItems()).toEqual([first.name]));
+    expect(total()).toEqual(["100", "円"]);
+
+    const paid = await checkoutApi.addPayment(resumed.draftId, resumed.version, { kind: "cash", tenderedYen: 100 });
+    await checkoutApi.finalize(paid.draftId, paid.version, "parked-recall-f171");
+    (poll as () => void)();
+    await vi.waitFor(() => expect(button("次の取引")).toBeDefined());
+    click(button("次の取引")!);
+    const empty = await vi.waitFor(async () => {
+      const current = await checkoutApi.getRegisterDraft(registerId, eventId);
+      expect(current).toMatchObject({ state: "editing", lines: [] });
+      return current;
+    });
+
+    click(elements().find(({ type, props }) => type === "button" && allElements(props.children as ReactNode)
+      .some((child) => child.type === "strong" && child.props.children === "保留／呼戻"))!);
+    await vi.waitFor(() => expect(elements().some(({ type, props }) => type === "strong" && props.children === parkedB.parkReferenceDisplay)).toBe(true));
+    click(button("呼び戻す")!);
+    await vi.waitFor(() => expect(cartItems()).toEqual([second.name]));
+    expect(total()).toEqual(["150", "円"]);
+    expect(await checkoutApi.getDraft(empty.draftId)).toMatchObject({ state: "canceled" });
+    expect(await checkoutApi.getRegisterDraft(registerId, eventId)).toMatchObject({ draftId: draftB.draftId, state: "editing" });
+
+    (poll as () => void)();
+    click(button("すべて")!);
+    click(elements().find(({ type, props }) => type === "button" && allElements(props.children as ReactNode)
+      .some((child) => child.props.className === "product-card-name-text" && child.props.children === first.name))!);
+    await vi.waitFor(() => expect(cartItems()).toEqual([second.name, first.name]));
+    expect(total()).toEqual(["250", "円"]);
+  } finally {
+    stop?.();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    await app.close();
+  }
+}, 15_000);
+
 it("一般担当者の業務タブでは運用ダッシュボードが無効表示になり、取得要求は発生しない（F-137）", async () => {
   const { app, actor, catalog, businessSession, cashSession, appNode } = await setup("001");
   expect(actor.role).toBe("operator");

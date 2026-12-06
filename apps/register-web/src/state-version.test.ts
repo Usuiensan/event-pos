@@ -24,6 +24,17 @@ describe("REST状態の巻き戻り防止", () => {
     expect(shouldApplyDraft(current, incoming)).toBe(false);
   });
 
+  it.each(["editing", "payment", "finalizing"] as const)("保留表示中に届いた別のアクティブな会計 (%s) は更新時刻で比較する（F-171）", (state) => {
+    const parked = { draftId: "B", state: "parked", version: 3, createdAt: "2026-08-02T00:02:00.000Z", updatedAt: "2026-08-02T00:03:00.000Z" } as CheckoutDraft;
+    const recalled = { draftId: "A", state, version: 4, createdAt: "2026-08-02T00:00:00.000Z", updatedAt: "2026-08-02T00:04:00.000Z" } as CheckoutDraft;
+
+    expect(shouldApplyDraft(parked, recalled)).toBe(true);
+    expect(shouldApplyDraft(parked, { ...recalled, updatedAt: parked.updatedAt })).toBe(true);
+    expect(shouldApplyDraft(parked, { ...recalled, updatedAt: "2026-08-02T00:01:00.000Z" })).toBe(false);
+    expect(shouldApplyDraft(recalled, parked)).toBe(false);
+    expect(shouldApplyDraft(recalled, { ...recalled, state: "parked", version: 3 })).toBe(false);
+  });
+
   it("遅れて届いた古いdraft versionを拒否する", () => {
     const current = { draftId: "draft-1", state: "editing", version: 5, createdAt: "2026-08-02T00:00:00.000Z" } as never;
     expect(shouldApplyDraft(current, { draftId: "draft-1", state: "editing", version: 4, createdAt: "2026-08-02T00:00:00.000Z" } as never)).toBe(false);

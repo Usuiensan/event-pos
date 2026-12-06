@@ -20,6 +20,10 @@ export function shouldApplyDraft(current: CheckoutDraft | null, incoming: Checko
     return incoming.updatedAt >= current.updatedAt;
   }
   const incomingActive = isActiveDraft(incoming.state);
+  if (incomingActive && current.state === "parked") {
+    // 同時刻ならレジ別GETが優先したアクティブな下書きを適用する。
+    return incoming.updatedAt >= current.updatedAt;
+  }
   if (!incomingActive && isActiveDraft(current.state)) return false;
   if (!incomingActive && current.state === "completed") {
     // サーバーが正（F-156）。完了表示中でも、レジ別取得が選んだ別会計の保留・中止は
