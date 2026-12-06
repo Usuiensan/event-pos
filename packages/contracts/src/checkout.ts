@@ -94,30 +94,17 @@ export function calculateSale(inputLines: readonly SaleCalculationLineInput[], r
   if (activeInputs.length === 0) throw new SaleCalculationError("INVALID_LINE", "有効な販売明細がありません");
   const lines: CalculatedSaleLine[] = activeInputs.map((line) => ({ ...line, grossYen: line.priceInclTax * line.quantity, discountYen: 0, taxYen: 0, netYen: line.priceInclTax * line.quantity }));
   const discounts: CalculatedDiscount[] = [];
-  const quantities = lines.reduce((map, line) => map.set(line.productCode, (map.get(line.productCode) ?? 0) + line.quantity), new Map<string, number>());
-  const unallocatedQuantities = lines.map((line) => line.quantity);
-
-  for (const applied of calculateAutoDiscounts(quantities, rules)) {
-    const rule = rules.find((candidate) => candidate.id === applied.ruleId)!;
-    const required = new Map(rule.requiredProducts.map((item) => [item.productCode, item.quantity * applied.applications]));
-    const targets: WeightedTarget[] = [];
-    for (const [index, line] of lines.entries()) {
-      const needed = required.get(line.productCode) ?? 0;
-      const available = unallocatedQuantities[index]!;
-      const quantity = Math.min(available, needed);
-      if (quantity === 0) continue;
-      required.set(line.productCode, needed - quantity);
-      unallocatedQuantities[index] = available - quantity;
-      const amount = line.priceInclTax * quantity;
-      targets.push({ lineId: line.lineId, weight: amount, capacity: amount, quantity, tie: line.lineNo });
-    }
-    const allocations = allocateLargestRemainder(Math.min(applied.discountYen, targets.reduce((sum, target) => sum + target.capacity, 0)), targets);
+  for (const { rule, discountYen, targets } of calculateAutoDiscounts(lines, rules)) {
+    const allocations = allocateLargestRemainder(discountYen, targets.map(({ lineIndex, quantity, grossYen }) => {
+      const line = lines[lineIndex]!;
+      return { lineId: line.lineId, weight: grossYen, capacity: grossYen, quantity, tie: line.lineNo };
+    }));
     for (const allocation of allocations) {
       const line = lines.find((candidate) => candidate.lineId === allocation.lineId)!;
       line.discountYen += allocation.amountYen;
       line.netYen -= allocation.amountYen;
     }
-    discounts.push({ id: `auto:${applied.ruleId}`, kind: "auto", label: applied.label, valueKind: "amount", value: rule.discountYen, amountYen: allocations.reduce((sum, item) => sum + item.amountYen, 0), allocations });
+    discounts.push({ id: `auto:${rule.id}`, kind: "auto", label: rule.label, valueKind: "amount", value: rule.discountYen, amountYen: discountYen, allocations });
   }
 
   for (const line of lines) {

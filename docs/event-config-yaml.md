@@ -15,6 +15,8 @@ assets/                 顧客画面用の非秘密アセット
 
 最小例は [event-config/demo](../event-config/demo)。商品・担当者・UI・値引き・帳票を分離し、Git差分から変更理由を判断できる。
 
+`discounts.yaml` のルールが競合する場合は、対象明細の実売価を各ルールの上限として、実際の値引きの合計が最大になる組合せを適用する。設定額の上限と会計時の計算は [自動値引き](register-catalog-json.md#自動値引き-autodiscountrules) を参照。
+
 ## 検証と生成
 
 ```powershell

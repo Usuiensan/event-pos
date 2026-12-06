@@ -325,6 +325,50 @@ describe("durable checkout API", () => {
     expect(response.json().lines).toMatchObject([{ productCode: "491217631016501000", name: "定期刊行物 17631 2026年1月号", priceInclTax: 1100, taxCategory: "exclusive_10", source: "scan" }]);
     expect((await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/periodicals`, headers: { "if-match": "2" }, payload: { code: "4912176310165" } })).statusCode).toBe(400);
   });
+
+  it.each([
+    { label: "セット単独", competing: false },
+    { label: "単品値引きと競合", competing: true },
+  ])("定期刊行物の実売価で自動値引きを選び、現金会計を一度だけ確定する（$label、F-169）", async ({ competing }) => {
+    const { app, db } = makeApp();
+    const magazine = { productCode: "491217631016501000", quantity: 1 };
+    const book = { productCode: "00000001", quantity: 1 };
+    const magazineRule = { id: "magazine", label: "雑誌1500円引き", requiredProducts: [magazine], discountYen: 1500, priority: 0 };
+    const pairRule = { id: "pair", label: "セット1300円引き", requiredProducts: [magazine, book], discountYen: 1300, priority: 0 };
+    await installCatalog(app, {
+      ...catalog, quickEntries: [], autoDiscountRules: competing ? [magazineRule, pairRule] : [pairRule],
+      products: [
+        { ...catalog.products[0]!, productCode: magazine.productCode, name: "雑誌", priceInclTax: 2000 },
+        { ...catalog.products[0]!, name: "書籍", priceInclTax: 900 },
+      ],
+    });
+    const draft = await startDraft(app);
+    const scanned = await app.inject({
+      method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/periodicals`,
+      headers: { "if-match": String(draft.version) }, payload: { code: magazine.productCode },
+    });
+    expect(scanned.statusCode).toBe(201);
+    const combined = await addLine(app, scanned.json(), book.productCode);
+    expect(combined.lines).toMatchObject([{ priceInclTax: 1100 }, { priceInclTax: 900 }]);
+    expect(combined.calculation).toMatchObject({ discountTotalYen: 1300, totalYen: 700, discounts: [{ id: "auto:pair", amountYen: 1300 }] });
+
+    const paid = await addPayment(app, combined, "cash", undefined, 1000);
+    const first = await finalize(app, paid, "periodical-discount");
+    expect(first.statusCode).toBe(201);
+    const result = first.json();
+    expect(result).toMatchObject({ subtotalYen: 2000, discountTotalYen: 1300, totalYen: 700 });
+    const recorded = await app.inject(`/api/v1/transactions/${result.transactionId}`);
+    expect(recorded.statusCode).toBe(200);
+    expect(recorded.json().payments).toMatchObject([{ kind: "cash", amountYen: 700, tenderedYen: 1000, changeYen: 300 }]);
+
+    const retry = await finalize(app, paid, "periodical-discount");
+    expect(retry.statusCode).toBe(201);
+    expect(retry.json()).toEqual(result);
+    expect(db.prepare("SELECT transaction_id FROM transactions").all()).toEqual([{ transaction_id: result.transactionId }]);
+    expect(db.prepare("SELECT transaction_id, amount_yen FROM cash_movements WHERE transaction_id IS NOT NULL").all()).toEqual([{ transaction_id: result.transactionId, amount_yen: 700 }]);
+    expect(db.prepare("SELECT transaction_id, job_id FROM print_jobs WHERE document_type='receipt'").all()).toEqual([{ transaction_id: result.transactionId, job_id: result.printJobId }]);
+  });
+
   it("販売停止の定期刊行物は18桁バーコード経由でも販売できない", async () => {
     const { app, db } = makeApp();
     const offSaleCatalog = { ...catalog, products: [...catalog.products, { productCode: "491217631016501000", name: "定期刊行物 17631 2026年1月号", priceInclTax: 1100, taxRate: 10, taxCategory: "inclusive_10", saleState: "off_sale" }] };

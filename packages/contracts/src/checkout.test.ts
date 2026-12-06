@@ -42,6 +42,28 @@ describe("server-side sale calculation", () => {
     ]);
   });
 
+  it("異なる単価の明細ではルールの適用回数をまとめ、実効額が最大になる順に配賦する", () => {
+    const book = { productCode: "00000001", quantity: 1 };
+    const rules = [
+      { id: "a-set", label: "セット値引き", discountYen: 60, requiredProducts: [book, { productCode: "00000002", quantity: 1 }] },
+      { id: "z-single", label: "単品値引き", discountYen: 35, requiredProducts: [book] },
+    ];
+    const sale = calculateSale([
+      line({ lineId: "low", lineNo: 1, priceInclTax: 10, quantity: 2 }),
+      line({ lineId: "high", lineNo: 2, priceInclTax: 100, quantity: 2 }),
+      line({ lineId: "extra", lineNo: 3, productCode: "00000002", priceInclTax: 10 }),
+    ], rules);
+    expect(sale).toMatchObject({ subtotalYen: 230, discountTotalYen: 165, totalYen: 65 });
+    expect(sale.discounts).toMatchObject([
+      { id: "auto:z-single", value: 35, amountYen: 105, allocations: [
+        { lineId: "low", quantity: 2, amountYen: 18 }, { lineId: "high", quantity: 1, amountYen: 87 },
+      ] },
+      { id: "auto:a-set", value: 60, amountYen: 60, allocations: [
+        { lineId: "high", quantity: 1, amountYen: 55 }, { lineId: "extra", quantity: 1, amountYen: 5 },
+      ] },
+    ]);
+  });
+
   it("allows a 100% manual discount after an automatic discount without going negative", () => {
     const rules = [{ id: "pair", label: "2個値引", requiredProducts: [{ productCode: "00000001", quantity: 2 }], discountYen: 20 }];
     const sale = calculateSale([line({ quantity: 2, manualDiscount: { kind: "rate", value: 100 } })], rules);
