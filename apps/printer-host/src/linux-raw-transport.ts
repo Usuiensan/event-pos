@@ -13,7 +13,10 @@ export class LinuxRawTransport implements PrinterTransport {
         return statusObservation(status, { adapter: "linux-raw", devicePath: this.devicePath, statusProbe: raw });
       }
       const raw = await this.session.query(); if (raw.some((item) => !item.responseHex)) await this.session.close(); return { ...decodeDleEot(raw, this.drawerOpenHigh), raw: { adapter: "linux-raw", devicePath: this.devicePath, statusProbe: raw } };
-    } catch (error) { return statusObservation("unknown", { adapter: "linux-raw", devicePath: this.devicePath, error: error instanceof Error ? error.message : String(error) }); }
+    } catch (error) {
+      const status = !this.statusProbe && error instanceof Error && (error as NodeJS.ErrnoException).code === "ENOENT" ? "offline" : "unknown";
+      return statusObservation(status, { adapter: "linux-raw", devicePath: this.devicePath, error: error instanceof Error ? error.message : String(error) });
+    }
   }
   async send(bytes: Uint8Array): Promise<SendReceipt> {
     let acceptedBytes = 0;

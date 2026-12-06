@@ -1,9 +1,12 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import { bytesSha256 } from "@event-pos/escpos";
-import type { PrinterDispatchFailure, PrinterDispatchResult, PrintJob } from "@event-pos/contracts";
+import type { PrinterDispatchFailure, PrinterDispatchResult, PrinterStatusObservation, PrintJob } from "@event-pos/contracts";
 import { buildPrinterHost } from "@event-pos/printer-host/app";
-import { FakeTransport, TransportSendError } from "@event-pos/printer-host/transport";
+import { FakeTransport, TransportSendError, type PrinterTransport } from "@event-pos/printer-host/transport";
 import { buildApp } from "./app.js";
 import { createPrintJob, getPrintJob, openDatabase, type PosDatabase } from "./db.js";
 import { getPrintQueueStatus, PersistentPrintQueue, PrinterHostFailure } from "./print-queue.js";
@@ -231,6 +234,75 @@ describe("persistent print queue", () => {
   });
 
   describe("接続待ち (F-109)", () => {
+    it("Linux RAWのデバイスが戻り、状態を確認できたら先頭から一度ずつ送る (F-170)", async () => {
+      const { LinuxRawTransport } = await vi.importActual<{
+        LinuxRawTransport: new (path: string, statusProbe: undefined, onWrite: undefined, timeoutMs: number) => PrinterTransport;
+      }>("../../printer-host/src/linux-raw-transport.js");
+      const db = database();
+      enqueueRaw(db, "head"); enqueueRaw(db, "tail");
+      const dir = await mkdtemp(join(tmpdir(), "event-pos-printer-"));
+      const devicePath = join(dir, "lp0");
+      const start = Date.parse("2026-08-02T00:00:00.000Z");
+      const realNow = Date.now;
+      let elapsedMs = 0;
+      const hostClock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + elapsedMs);
+      const app = buildPrinterHost({ transport: new LinuxRawTransport(devicePath, undefined, undefined, 10) });
+      const acceptedJobs: string[] = [];
+      const accept = vi.fn(async (job: PrintJob) => {
+        const response = await app.inject({ method: "POST", url: "/api/v1/print-jobs", payload: job });
+        if (response.statusCode === 409) throw new PrinterHostFailure(response.json().failure);
+        expect(response.statusCode).toBe(201);
+        const result = response.json<PrinterDispatchResult>();
+        acceptedJobs.push(result.jobId);
+        return result;
+      });
+      const getStatus = vi.fn(async () => {
+        const response = await app.inject("/api/v1/printer/status");
+        expect(response.statusCode).toBe(200);
+        return response.json<{ observation: PrinterStatusObservation }>().observation;
+      });
+      const queue = new PersistentPrintQueue(db, { accept, getStatus }, () => new Date(start + elapsedMs));
+      try {
+        await queue.runOnce();
+        // 旧方式の再試行時刻と接続待ちの確認時刻を進め、22秒を越える。
+        for (const time of [2_000, 5_000, 7_000, 10_000, 15_000, 20_000, 22_000, 25_000]) {
+          elapsedMs = time;
+          await queue.runOnce();
+        }
+        expect(getPrintJob(db, "head")).toMatchObject({ state: "retry_wait", deliveryCertainty: "not_sent" });
+        expect(queue.getStatus()).toMatchObject({ blockReason: "device_offline", jobId: "head", waitingJobs: 2 });
+        expect(getStatus).toHaveBeenCalledTimes(5);
+        expect(accept).toHaveBeenCalledTimes(1);
+        expect(acceptedJobs).toEqual([]);
+        expect(db.prepare("SELECT job_id, accepted_bytes, error_code FROM print_attempts").all()).toEqual([
+          { job_id: "head", accepted_bytes: 0, error_code: "PRINTER_OFFLINE" },
+        ]);
+
+        await writeFile(devicePath, Buffer.alloc(0));
+        elapsedMs = 30_000;
+        expect(await queue.runOnce()).toBe("blocked");
+        expect(accept).toHaveBeenCalledTimes(1);
+
+        // 状態APIと先頭ジョブの再要求で、DLE EOTの4応答を2回読む。
+        await writeFile(devicePath, Buffer.alloc(32));
+        elapsedMs = 40_000;
+        expect(await queue.runOnce()).toBe("processed");
+        expect(acceptedJobs).toEqual(["head"]);
+        expect(await queue.runOnce()).toBe("processed");
+        expect(await queue.runOnce()).toBe("idle");
+        expect(acceptedJobs).toEqual(["head", "tail"]);
+        expect(accept.mock.calls.map(([job]) => job.jobId)).toEqual(["head", "head", "tail"]);
+        for (const jobId of ["head", "tail"]) {
+          expect(getPrintJob(db, jobId)).toMatchObject({ state: "completed", deliveryCertainty: "accepted" });
+        }
+      } finally {
+        await queue.stop();
+        await app.close();
+        hostClock.mockRestore();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     async function waitForConnection() {
       const db = database();
       enqueueRaw(db, "head"); enqueueRaw(db, "tail");
