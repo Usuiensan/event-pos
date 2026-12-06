@@ -365,7 +365,9 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   };
   const canCancelRegistration = canCancelDraftRegistration(serverDraft) && !checkoutLocked;
   const canOpenPayment = canOpenDraftPayment(serverDraft) && !checkoutLocked;
-  const autoDiscounts = calculateAutoDiscounts(activeCart.reduce((quantities, line) => quantities.set(line.product.productCode, (quantities.get(line.product.productCode) ?? 0) + line.quantity), new Map<string, number>()), catalog.autoDiscountRules ?? []);
+  const autoDiscounts = calculateAutoDiscounts(activeCart.map(({ product, quantity }) => ({
+    productCode: product.productCode, priceInclTax: product.priceInclTax, quantity,
+  })), catalog.autoDiscountRules ?? []);
   const autoDiscountYen = autoDiscounts.reduce((sum, discount) => sum + discount.discountYen, 0);
   const visibleProducts = visibleRegisterProducts(catalog.products, productTab);
   const total = authoritativeTotal ?? activeCart.reduce((sum, line) => sum + line.product.priceInclTax * line.quantity, 0) - autoDiscountYen;
@@ -1128,7 +1130,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
   const registeredPaidYen = registeredPayments.reduce((sum, payment) => sum + payment.amountYen, 0);
   const remainingYen = Math.max(0, total - registeredPaidYen);
   const customerCheckoutStatus = paymentFinished ? (completedPaymentSummary.hasTendered ? `お預り ${received.toLocaleString()}円　お釣り ${completedPaymentSummary.changeYen.toLocaleString()}円` : `支払方法 ${completedPaymentLabel}　会計済み`) : showPayment ? (inputAmount !== null ? `お預り入力 ${inputAmount.toLocaleString()}円` : "お支払いをお願いします") : null;
-  const displayDiscounts = role === "customer" ? projectedDiscounts : (serverDraft?.calculation.discounts.map((discount) => ({ label: discount.label, amountYen: discount.amountYen })) ?? autoDiscounts.map((discount) => ({ label: `${discount.label}${discount.applications > 1 ? ` ×${discount.applications}` : ""}`, amountYen: discount.discountYen })));
+  const displayDiscounts = role === "customer" ? projectedDiscounts : (serverDraft?.calculation.discounts.map((discount) => ({ label: discount.label, amountYen: discount.amountYen })) ?? autoDiscounts.map(({ rule, applications, discountYen }) => ({ label: `${rule.label}${applications > 1 ? ` ×${applications}` : ""}`, amountYen: discountYen })));
    const isLineHighlighted = (line: { product: ProductDefinition; cancelled?: boolean }) => highlighted === `${line.cancelled ? "cancelled" : "active"}:${line.product.productCode}`;
    const lineClassName = (line: { product: ProductDefinition; cancelled?: boolean }) => `${line.cancelled ? "cancelled-line" : ""} ${isLineHighlighted(line) ? `line-highlight line-animation-${highlightAnimation}` : ""}`;
    const isQuantityAnimated = (line: { product: ProductDefinition; cancelled?: boolean }) => isLineHighlighted(line) && highlightAnimation === "quantity";
