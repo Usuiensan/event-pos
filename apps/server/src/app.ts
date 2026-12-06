@@ -227,7 +227,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
       const record = saveCatalog(options.database, catalog.eventId, exportEventCatalog(catalog));
       synchronizeCatalogStaff(options.database, catalog);
       return reply.code(200).send({ catalog, updatedAt: record.updatedAt });
-    } catch (error) { if (error instanceof CheckoutError) return reply.code(error.status).send({ error: error.code, message: error.message }); return reply.code(400).send({ error: "invalid_catalog", message: error instanceof Error ? error.message : "invalid_catalog" }); }
+    } catch (error) { if (error instanceof AuthError || error instanceof CheckoutError) return reply.code(error.status).send({ error: error.code, message: error.message }); return reply.code(400).send({ error: "invalid_catalog", message: error instanceof Error ? error.message : "invalid_catalog" }); }
   });
   app.post<{ Params: { eventId: string } }>("/api/v1/events/:eventId/catalog/reload", async (request, reply) => {
     if (!options.eventConfigDirectory) return reply.code(503).send({ error: "event_config_not_configured", message: "POS_EVENT_CONFIG_DIRが設定されていません" });
@@ -241,7 +241,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
       const record = saveCatalog(options.database, catalog.eventId, exportEventCatalog(catalog), "catalog_reload");
       synchronizeCatalogStaff(options.database, catalog);
       return reply.code(200).send({ catalog, updatedAt: record.updatedAt, source: "yaml" });
-    } catch (error) { if (error instanceof CheckoutError) return reply.code(error.status).send({ error: error.code, message: error.message }); return reply.code(400).send({ error: "catalog_reload_failed", message: error instanceof Error ? error.message : "YAML再読み込みに失敗しました" }); }
+    } catch (error) { if (error instanceof AuthError || error instanceof CheckoutError) return reply.code(error.status).send({ error: error.code, message: error.message }); return reply.code(400).send({ error: "catalog_reload_failed", message: error instanceof Error ? error.message : "YAML再読み込みに失敗しました" }); }
   });
   app.get<{ Querystring: { eventId?: string; businessDate?: string; cashboxId?: string } }>("/api/v1/backup-artifacts", async (request, reply) => {
     const auth = cashAuth(options.database, request, "manager", options.requireAuth ?? options.requireCashAuth ?? false); if (!auth.ok) return reply.code(auth.status).send({ error: auth.error });

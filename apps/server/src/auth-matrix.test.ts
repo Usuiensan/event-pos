@@ -118,4 +118,28 @@ describe("権限マトリクス回帰", () => {
     // 客側経路は公開のまま
     expect((await app.inject({ method: "GET", url: "/api/v1/registers/register-1/audio-settings" })).statusCode).toBe(200);
   });
+
+  it("F-178: カタログPUT・reloadの認証失敗は401/403で返る（400に化けない）", async () => {
+    const { app, operator } = await setup();
+    const putNone = await app.inject({ method: "PUT", url: "/api/v1/events/e1/catalog", payload: catalog });
+    expect(putNone.statusCode).toBe(401);
+    expect(putNone.json().error).toBe("AUTH_REQUIRED");
+    const putOperator = await app.inject({ method: "PUT", url: "/api/v1/events/e1/catalog", headers: operator, payload: catalog });
+    expect(putOperator.statusCode).toBe(403);
+    expect(putOperator.json().error).toBe("FORBIDDEN");
+  });
+
+  it("F-178: catalog/reloadの認証失敗は401/403で返る", async () => {
+    const { resolve } = await import("node:path");
+    const app = buildApp({ database: openDatabase(), requireAuth: true, eventConfigDirectory: resolve(import.meta.dirname, "../../../event-config/demo") });
+    apps.push(app);
+    expect((await app.inject({ method: "POST", url: "/api/v1/events/demo-event-large/catalog/reload", payload: {} })).statusCode).toBe(200);
+    const operator = await signInForTest(app, { eventId: "demo-event-large", responsibleNumber: "002", terminalId: "register-1" });
+    const none = await app.inject({ method: "POST", url: "/api/v1/events/demo-event-large/catalog/reload", payload: {} });
+    expect(none.statusCode).toBe(401);
+    expect(none.json().error).toBe("AUTH_REQUIRED");
+    const byOperator = await app.inject({ method: "POST", url: "/api/v1/events/demo-event-large/catalog/reload", headers: operator, payload: {} });
+    expect(byOperator.statusCode).toBe(403);
+    expect(byOperator.json().error).toBe("FORBIDDEN");
+  });
 });
