@@ -53,4 +53,29 @@ describe("権限マトリクス回帰", () => {
     // 認証済みなら存在しない取引は 404（認証で止まっていない）
     expect((await app.inject({ method: "GET", url, headers: operator })).statusCode).toBe(404);
   });
+
+  it("F-177: 音声設定・読み上げ・年齢確認要求は operator 認証なしでは通らない", async () => {
+    const { app, database, operator, cashSessionId } = await setup();
+    const audioBody = { tapVolume: 10, errorVolume: 10, systemErrorVolume: 10, speechVolume: 10, speakerId: 3 };
+    expect((await app.inject({ method: "PUT", url: "/api/v1/registers/register-1/audio-settings", payload: audioBody })).statusCode).toBe(401);
+    expect((await app.inject({ method: "PUT", url: "/api/v1/registers/register-1/audio-settings", headers: { "x-pos-role": "admin", "x-pos-actor-id": "001" }, payload: audioBody })).statusCode).toBe(401);
+    expect((await app.inject({ method: "POST", url: "/api/v1/registers/register-1/audio-announcements", payload: { text: "unauth" } })).statusCode).toBe(401);
+    expect(database.prepare("SELECT COUNT(*) AS count FROM audio_announcements").get()).toEqual({ count: 0 });
+    // 年齢確認要求: 下書きを用意して無認証作成・取消を試す
+    const draft = await app.inject({ method: "POST", url: "/api/v1/registers/register-1/sale-drafts", headers: operator, payload: { eventId: "e1", staffId: "002", terminalId: "register-1", businessDate: "2026-12-06" } });
+    const draftId = draft.json().draftId as string;
+    const ageBody = { eventId: "e1", cashSessionId, draftId, minimumAge: 20 };
+    expect((await app.inject({ method: "POST", url: "/api/v1/registers/register-1/age-confirmation-requests", payload: ageBody })).statusCode).toBe(401);
+    const created = await app.inject({ method: "POST", url: "/api/v1/registers/register-1/age-confirmation-requests", headers: operator, payload: ageBody });
+    expect(created.statusCode).toBe(201);
+    const requestId = created.json().requestId as string;
+    const cancelUrl = `/api/v1/registers/register-1/age-confirmation-requests/${requestId}?eventId=e1&cashSessionId=${encodeURIComponent(cashSessionId)}&draftId=${draftId}`;
+    expect((await app.inject({ method: "DELETE", url: cancelUrl })).statusCode).toBe(401);
+    expect((await app.inject({ method: "DELETE", url: cancelUrl, headers: operator })).statusCode).toBe(204);
+    // 正規経路は通る
+    expect((await app.inject({ method: "PUT", url: "/api/v1/registers/register-1/audio-settings", headers: operator, payload: audioBody })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/api/v1/registers/register-1/audio-announcements", headers: operator, payload: { text: "ok" } })).statusCode).toBe(201);
+    // 客側経路は公開のまま
+    expect((await app.inject({ method: "GET", url: "/api/v1/registers/register-1/audio-settings" })).statusCode).toBe(200);
+  });
 });

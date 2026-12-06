@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
 import type { PosDatabase } from "./db.js";
 import { CheckoutError, getRegisterSaleDraft, immediate, uuidV7 } from "./checkout-store.js";
-import { requireAuthActor } from "./auth.js";
+import { AuthError, requireAuthActor } from "./auth.js";
 
 export const CUSTOMER_HEARTBEAT_TTL_MS = 5_000;
 
@@ -189,6 +189,7 @@ function acknowledgeAgeRequest(db: PosDatabase, registerId: string, requestId: s
 }
 
 function sendError(reply: { code(status: number): { send(value: unknown): unknown }; request: { id: string } }, error: unknown): unknown {
+  if (error instanceof AuthError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, details: {}, requestId: reply.request.id } });
   if (error instanceof CheckoutError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, details: error.details, requestId: reply.request.id } });
   return reply.code(500).send({ error: { code: "REALTIME_INTERNAL_ERROR", message: error instanceof Error ? error.message : "端末同期に失敗しました", details: {}, requestId: reply.request.id } });
 }
@@ -228,6 +229,8 @@ export function registerRealtimeRoutes(app: FastifyInstance, database: PosDataba
 
   app.put<{ Params: { registerId: string }; Body: Omit<AudioSettings, "version" | "updatedAt"> }>("/api/v1/registers/:registerId/audio-settings", async (request, reply) => {
     try {
+      // F-177: 音声設定の変更は店員操作のため operator 認証を要する（取得は客側も使うため公開のまま）。
+      requireAuthActor(database, request, "operator", authRequired);
       const settings = saveAudioSettings(database, request.params.registerId, request.body);
       hub.notify({ type: "audio-settings.changed", registerId: request.params.registerId, version: settings.version });
       return settings;
@@ -235,6 +238,8 @@ export function registerRealtimeRoutes(app: FastifyInstance, database: PosDataba
   });
 
   app.post<{ Params: { registerId: string }; Body: { text?: string } }>("/api/v1/registers/:registerId/audio-announcements", async (request, reply) => {
+    // F-177: 読み上げ投入は店員操作のため operator 認証を要する。
+    try { requireAuthActor(database, request, "operator", authRequired); } catch (error) { return sendError(reply, error); }
     const text = request.body?.text?.trim();
     if (!text || text.length > 200) return reply.code(400).send({ error: { code: "INVALID_ANNOUNCEMENT", message: "読み上げ文は1～200文字で指定してください" } });
     const availability = hub.availability(request.params.registerId);
@@ -263,6 +268,8 @@ export function registerRealtimeRoutes(app: FastifyInstance, database: PosDataba
 
   app.post<{ Params: { registerId: string }; Body: AgeRequestInput }>("/api/v1/registers/:registerId/age-confirmation-requests", async (request, reply) => {
     try {
+      // F-177: 年齢確認要求の作成は店員操作のため operator 認証を要する（客側の応答は公開のまま）。
+      requireAuthActor(database, request, "operator", authRequired);
       const ageRequest = createAgeRequest(database, request.params.registerId, request.body ?? {});
       hub.notify({ type: "age-confirmation.changed", registerId: request.params.registerId, requestId: String(ageRequest.requestId) });
       return reply.code(201).send(ageRequest);
@@ -271,6 +278,7 @@ export function registerRealtimeRoutes(app: FastifyInstance, database: PosDataba
 
   app.delete<{ Params: { registerId: string; requestId: string }; Querystring: Partial<AgeRequestScope> }>("/api/v1/registers/:registerId/age-confirmation-requests/:requestId", async (request, reply) => {
     try {
+      requireAuthActor(database, request, "operator", authRequired);
       const { registerId, requestId } = request.params;
       cancelAgeRequest(database, registerId, requestId, request.query);
       hub.notify({ type: "age-confirmation.changed", registerId, requestId });
