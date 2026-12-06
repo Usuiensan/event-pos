@@ -16,7 +16,7 @@ import { getBackupArtifact, listBackupArtifacts, reserveBackupArtifactRegenerati
 import { registerOperationsDashboard } from "./operations-dashboard.js";
 import { registerBusinessRoutes } from "./business-routes.js";
 import { assertStaffChangeKeepsAdmin, synchronizeCatalogStaff } from "./business-store.js";
-import { AuthError, requireAuthActor } from "./auth.js";
+import { AuthError, findAuthActor, requireAuthActor } from "./auth.js";
 import { buildCatalog } from "@event-pos/catalog-config";
 import { registerConfigManagementRoutes } from "./config-management.js";
 import { registerServerFeatureRoutes } from "./server-features.js";
@@ -205,7 +205,17 @@ export function buildApp(options: AppOptions): FastifyInstance {
   app.get<{ Params: { eventId: string } }>("/api/v1/events/:eventId/catalog", async (request, reply) => {
     const record = getCatalog(options.database, request.params.eventId);
     if (!record) return reply.code(404).send({ error: "catalog_not_found" });
-    return { catalog: importEventCatalog(record.catalogJson), updatedAt: record.updatedAt };
+    const catalog = importEventCatalog(record.catalogJson);
+    if (options.requireAuth) {
+      reply.header("cache-control", "no-store");
+      const actor = findAuthActor(options.database, request);
+      if (actor?.eventId !== request.params.eventId) {
+        delete catalog.staffMembers;
+      } else if (actor.role !== "admin" && catalog.staffMembers) {
+        catalog.staffMembers = catalog.staffMembers.filter((member) => member.responsibleNumber === actor.responsibleNumber);
+      }
+    }
+    return { catalog, updatedAt: record.updatedAt };
   });
   app.put<{ Params: { eventId: string }; Body: EventCatalog | { json: string } }>("/api/v1/events/:eventId/catalog", async (request, reply) => {
     try {

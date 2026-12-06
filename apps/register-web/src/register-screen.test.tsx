@@ -67,7 +67,7 @@ async function setup(responsibleNumber: string, products: ProductDefinition[] = 
     quickEntries,
     staffMembers: [
       { responsibleNumber: "001", displayName: "一般担当者", role: "operator" },
-      { responsibleNumber: "002", displayName: "責任者", role: "manager" },
+      { responsibleNumber: "002", displayName: "責任者", role: "manager", permissions: ["reprint"] },
     ],
   };
   vi.stubGlobal("document", { getElementById: () => ({}) });
@@ -116,6 +116,43 @@ function baseSeeds(actor: AuthActor, catalog: unknown, businessSession: unknown,
     ...extra,
   ]);
 }
+
+it("サインオン前のカタログに担当者情報がなくてもサインオン後に個別権限を反映する（F-175）", async () => {
+  const { app, actor, catalog, businessSession, cashSession, appNode } = await setup("002");
+  try {
+    const publicCatalog = (await app.inject(`/api/v1/events/${catalog.eventId}/catalog`)).json().catalog;
+    expect(publicCatalog).not.toHaveProperty("staffMembers");
+    let cookie: string | undefined;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const response = await app.inject({
+        url,
+        method: init?.method === "POST" ? "POST" : "GET",
+        headers: { ...Object.fromEntries(new Headers(init?.headers)), ...(cookie ? { cookie } : {}) },
+        ...(typeof init?.body === "string" ? { payload: init.body } : {}),
+      });
+      const session = response.cookies.find(({ name }) => name === "event_pos_session");
+      if (session) cookie = `${session.name}=${session.value}`;
+      return new Response(response.body, { status: response.statusCode });
+    });
+
+    const signedOut = renderApp(appNode, baseSeeds(actor, publicCatalog, businessSession, cashSession, [
+      [5, true], [8, actor.responsibleNumber], [9, "---"], [11, null],
+    ]));
+    const form = allElements(signedOut).find(({ type }) => type === "form");
+    const submit = form!.props.onSubmit as (event: { preventDefault: () => void }) => void;
+    submit({ preventDefault() {} });
+
+    await vi.waitFor(() => {
+      const header = allElements(renderApp(appNode)).find(({ props }) => "canOpenDrawer" in props);
+      const renderHeader = header?.type as ((props: Record<string, unknown>) => ReactNode) | undefined;
+      const drawer = renderHeader && header ? findButton(renderHeader(header.props), "ドロアーを開く") : undefined;
+      expect(drawer?.props.disabled).toBe(false);
+    });
+  } finally {
+    vi.unstubAllGlobals();
+    await app.close();
+  }
+});
 
 it("定期刊行物のスキャン後はレジの明細・値引きと確定後の顧客画面が会計明細に従う（F-159）", async () => {
   const magazineCode = "491217631016501000";

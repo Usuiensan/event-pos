@@ -445,7 +445,7 @@ describe("最後の管理者の保護（F-078）", () => {
     expect(rejected.statusCode).toBe(409);
     expect(rejected.json()).toMatchObject({ error: "LAST_ACTIVE_ADMIN" });
     // 保存済みカタログ（画面表示）と割当が一致したままであること
-    const stored = await app.inject({ method: "GET", url: "/api/v1/events/last-admin-event/catalog" });
+    const stored = await app.inject({ method: "GET", url: "/api/v1/events/last-admin-event/catalog", headers: admin });
     expect(stored.json().catalog.staffMembers).toEqual([{ responsibleNumber: "001", displayName: "管理者", role: "admin" }]);
     expect(db.prepare("SELECT role FROM event_staff_assignments WHERE event_id='last-admin-event' AND responsible_number='001' AND active=1").get()).toEqual({ role: "admin" });
     const signIn = await app.inject({ method: "POST", url: "/api/v1/auth/sessions", payload: { eventId: "last-admin-event", responsibleNumber: "001", terminalId: "register-1" } });

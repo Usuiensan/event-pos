@@ -757,7 +757,7 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     void (async () => {
       try {
         const eventId = await resolveActiveEventId();
-        const response = await fetch(apiUrl(`/api/v1/events/${encodeURIComponent(eventId)}/catalog`));
+        const response = await fetch(apiUrl(`/api/v1/events/${encodeURIComponent(eventId)}/catalog`), { cache: "no-store" });
         if (!response.ok) {
           // デモは同梱カタログで起動できる。実イベントのカタログが読めない場合は
           // デモで代替せずエラーとして止める（誤開局の防止）。
@@ -1023,7 +1023,19 @@ function App({ role, registerNumber }: { role: RegisterRole; registerNumber: num
     const normalized = normalizeResponsibleNumber(responsibleNumber);
     if (!normalized) return showOperationError("責任者番号を入力してください。");
     setLifecycleLoading(true); setLifecycleError("");
-    void checkoutApi.signIn(catalog.eventId, normalized, registerId).then((actor) => { setResponsibleNumber(normalized); setSignedInResponsibleNumber(actor.responsibleNumber); setSignedInUser(actor.displayName); setAuthActor(actor); setShowSignIn(false); }).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false));
+    void checkoutApi.signIn(catalog.eventId, normalized, registerId).then(async (actor) => {
+      try {
+        const { catalog: loaded } = await checkoutApi.getCatalog(actor.eventId);
+        setCatalog(loaded as EventCatalog);
+      } catch {
+        setCatalogStatus("error");
+      }
+      setResponsibleNumber(normalized);
+      setSignedInResponsibleNumber(actor.responsibleNumber);
+      setSignedInUser(actor.displayName);
+      setAuthActor(actor);
+      setShowSignIn(false);
+    }).catch((error) => setLifecycleError(errorMessage(error))).finally(() => setLifecycleLoading(false));
   };
   const cancelRegistration = () => { if (checkoutLocked || draftRef.current?.state === "completed") return showOperationError("この取引は会計済みです。登録中止はできません。"); const draft = draftRef.current; if (!draft) return; void checkoutApi.cancelDraft(draft.draftId, draft.version).then(applyDraft).catch((error) => showSystemError(errorMessage(error), error)); };
   const selectedLineItem = selectedLine !== null ? cart[selectedLine] : undefined;

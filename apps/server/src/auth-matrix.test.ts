@@ -15,7 +15,8 @@ const catalog = {
   staffMembers: [
     { responsibleNumber: "001", displayName: "管理者", role: "admin" },
     { responsibleNumber: "002", displayName: "担当", role: "operator" },
-    { responsibleNumber: "003", displayName: "責任者", role: "manager" },
+    { responsibleNumber: "003", displayName: "責任者", role: "manager", permissions: ["reprint"] },
+    { responsibleNumber: "004", displayName: "別の担当", role: "operator" },
   ],
 };
 
@@ -35,6 +36,45 @@ async function setup() {
 }
 
 describe("権限マトリクス回帰", () => {
+  it("F-175: サインオン前も商品カタログは取得できるが担当者情報は含まない", async () => {
+    const { app } = await setup();
+    const response = await app.inject("/api/v1/events/e1/catalog");
+    expect(response.statusCode).toBe(200);
+    expect(response.json().catalog.products).toMatchObject(catalog.products);
+    expect(response.json().catalog).not.toHaveProperty("staffMembers");
+  });
+
+  it.each([
+    ["operator", [catalog.staffMembers[1]]],
+    ["manager", [catalog.staffMembers[2]]],
+    ["admin", catalog.staffMembers],
+  ] as const)("F-175: %s が対象イベントで閲覧できる担当者情報", async (role, expectedStaff) => {
+    const { app, [role]: headers } = await setup();
+    const response = await app.inject({ url: "/api/v1/events/e1/catalog", headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().catalog.staffMembers).toEqual(expectedStaff);
+    expect(response.headers["cache-control"]).toBe("no-store");
+  });
+
+  it("F-175: 別イベントの管理者には担当者情報を返さない", async () => {
+    const { app, admin } = await setup();
+    const url = "/api/v1/events/e2/catalog";
+    expect((await app.inject({ method: "PUT", url, payload: { ...catalog, eventId: "e2" } })).statusCode).toBe(200);
+    const response = await app.inject({ url, headers: admin });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().catalog).not.toHaveProperty("staffMembers");
+  });
+
+  it("F-175: 認証OFFのカタログは担当者情報を全件返す", async () => {
+    const app = buildApp({ database: openDatabase(), requireAuth: false });
+    apps.push(app);
+    const url = "/api/v1/events/e1/catalog";
+    expect((await app.inject({ method: "PUT", url, payload: catalog })).statusCode).toBe(200);
+    const response = await app.inject(url);
+    expect(response.statusCode).toBe(200);
+    expect(response.json().catalog.staffMembers).toEqual(catalog.staffMembers);
+  });
+
   it("F-176: 現金ジャーナル候補は manager 認証なしでは読めず監査も残らない", async () => {
     const { app, database, operator, manager, cashSessionId } = await setup();
     const url = `/api/v1/cash-sessions/${encodeURIComponent(cashSessionId)}/journal-candidates?differenceYen=300`;
