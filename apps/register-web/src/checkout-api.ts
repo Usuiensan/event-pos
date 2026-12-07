@@ -130,7 +130,7 @@ const body = (value: unknown): string => JSON.stringify(value);
 export const checkoutApi = {
   getEvents: () => request<{ events: Array<{ eventId: string; updatedAt: string }> }>("/api/v1/event-catalogs"),
   getCatalog: (eventId: string) => request<{ catalog: unknown; updatedAt: string }>(`/api/v1/events/${encodeURIComponent(eventId)}/catalog`),
-  getManagementConfig: (eventId: string) => request<{ catalog: unknown; businessOpen: boolean; businessSession: BusinessSessionDto | null }>(`/api/v1/events/${encodeURIComponent(eventId)}/management-config`),
+  getManagementConfig: (eventId: string) => request<{ catalog: unknown; catalogVersion?: string; businessOpen: boolean; businessSession: BusinessSessionDto | null }>(`/api/v1/events/${encodeURIComponent(eventId)}/management-config`),
   getGs1CompanyPrefixes: (eventId: string) => request<{ registry: Gs1CompanyPrefixRegistry }>(`/api/v1/events/${encodeURIComponent(eventId)}/gs1-company-prefixes`),
   getIsdnProduct: (code: string) => request<{ info: IsdnProductInfo }>(`/api/v1/isdn/${encodeURIComponent(code)}`),
   getIsbnProduct: (code: string) => request<{ info: import("@event-pos/contracts").IsbnProductInfo }>(`/api/v1/isbn/${encodeURIComponent(code)}`),
@@ -147,7 +147,7 @@ export const checkoutApi = {
   getJournalDetail: (transactionId: string) => request<JournalDetailDto>(`/api/v1/transactions/${encodeURIComponent(transactionId)}/journal`),
   recordProductLookupAdoption: (eventId: string, productCode: string, fieldName: string, candidate: ProductLookupResult["candidates"][number]) => request<{ recorded: true }>(`/api/v1/events/${encodeURIComponent(eventId)}/product-lookup/adoptions`, { method: "POST", body: body({ productCode, fieldName, candidate }) }),
   recordProductLookupFeedback: (eventId: string, productCode: string, token: string, feedback: "negative" | "positive") => request<{ recorded: true }>(`/api/v1/events/${encodeURIComponent(eventId)}/product-lookup/feedback`, { method: "POST", body: body({ productCode, token, feedback }) }),
-  saveManagementConfig: (eventId: string, catalog: unknown) => request<{ catalog: unknown; gitCommitId: string | null }>(`/api/v1/events/${encodeURIComponent(eventId)}/management-config`, { method: "PUT", body: body({ catalog }) }),
+  saveManagementConfig: (eventId: string, catalog: unknown, baseVersion?: string) => request<{ catalog: unknown; catalogVersion?: string; gitCommitId: string | null }>(`/api/v1/events/${encodeURIComponent(eventId)}/management-config`, { method: "PUT", body: body({ catalog, ...(baseVersion === undefined ? {} : { baseVersion }) }) }),
   listReceiptTemplates: () => request<{ templates: Array<{ templateKey: string; version: number; sourceText: string; sourceSha256: string; status: string; assets: ReceiptAssetDescriptor[] }> }>("/api/v1/receipt-templates"),
   createReceiptTemplate: (templateKey: string, sourceText: string, assets: ReceiptAssetDescriptor[] = []) => request<{ templateKey: string; version: number; sourceSha256: string }>("/api/v1/receipt-templates", { method: "POST", body: body({ templateKey, sourceText, assets }) }),
   validateReceiptTemplate: (templateKey: string, version: number) => request<{ sourceSha256: string }>(`/api/v1/receipt-templates/${encodeURIComponent(templateKey)}/${version}/validate`, { method: "POST", body: body({}) }),
