@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { buildCatalog, writeCatalog } from "@event-pos/catalog-config";
@@ -16,6 +17,12 @@ import { lookupProductCandidates, recordProductLookupAdoption, recordProductLook
 import { listUnregisteredProducts } from "./provisional-products.js";
 
 const exec = promisify(execFile);
+
+// 管理画面2画面の同時編集で先発の保存が無言で消えるのを防ぐ楽観ロック用の版。
+// 保存済み catalogJson のハッシュなので、YAML往復の正規化を受けない。
+function catalogVersion(catalogJson: string): string {
+  return createHash("sha256").update(catalogJson).digest("hex");
+}
 export type ConfigManagementOptions = { database: PosDatabase; configDirectory?: string; configRepository?: string; authRequired: boolean; realtimeHub?: RealtimeHub };
 
 function failure(reply: FastifyReply, error: unknown): unknown {
@@ -97,13 +104,14 @@ async function commitConfig(repository: string, configDirectory: string, actor: 
 }
 
 export function registerConfigManagementRoutes(app: FastifyInstance, options: ConfigManagementOptions): void {
+  let managementConfigSaveQueue: Promise<unknown> = Promise.resolve();
   app.get<{ Params: { eventId: string } }>("/api/v1/events/:eventId/management-config", async (request, reply) => {
     try {
       requireAuthActor(options.database, request, "manager", options.authRequired);
       const record = getCatalog(options.database, request.params.eventId);
       if (!record) return reply.code(404).send({ error: { code: "CATALOG_NOT_FOUND", message: "設定が見つかりません", details: {}, requestId: request.id } });
       const businessSession = getOpenBusinessSession(options.database, request.params.eventId) ?? null;
-      return { catalog: importEventCatalog(record.catalogJson), businessOpen: Boolean(businessSession), businessSession };
+      return { catalog: importEventCatalog(record.catalogJson), catalogVersion: catalogVersion(record.catalogJson), businessOpen: Boolean(businessSession), businessSession };
     } catch (error) { return failure(reply, error); }
   });
 
@@ -282,13 +290,21 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
     } catch (error) { return failure(reply, error); }
   });
 
-  app.put<{ Params: { eventId: string }; Body: { catalog: EventCatalog } }>("/api/v1/events/:eventId/management-config", async (request, reply) => {
+  app.put<{ Params: { eventId: string }; Body: { catalog: EventCatalog; baseVersion?: string } }>("/api/v1/events/:eventId/management-config", async (request, reply) => {
+    // 版検査から保存までを直列化し、同時PUT同士の競合（YAML書き出しの衝突含む）を防ぐ。
+    const run = managementConfigSaveQueue.then(async () => {
     try {
       const actor = requireAuthActor(options.database, request, "manager", options.authRequired);
       if (!options.configDirectory) throw new Error("POS_EVENT_CONFIG_DIRが設定されていません");
       if (getOpenBusinessSession(options.database, request.params.eventId)) throw new Error("営業中は設定を保存できません");
       const catalog = importEventCatalog(JSON.stringify(request.body?.catalog));
       if (catalog.eventId !== request.params.eventId || (options.authRequired && actor.eventId !== catalog.eventId)) throw new Error("eventIdが一致しません");
+      if (request.body?.baseVersion !== undefined) {
+        const current = getCatalog(options.database, request.params.eventId);
+        if (!current || catalogVersion(current.catalogJson) !== request.body.baseVersion) {
+          throw new CheckoutError(409, "CONFIG_CONFLICT", "他の管理画面で設定が更新されています。再読込してから編集し直してください");
+        }
+      }
       assertStaffChangeKeepsAdmin(options.database, catalog);
       // YAMLへ書き出す前に検証し、印字できない設定がファイル側へ先行公開されないようにする。
       validateCatalogPrintability(catalog);
@@ -298,7 +314,10 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
       const record = saveCatalog(options.database, verified.eventId, exportEventCatalog(verified));
       synchronizeCatalogStaff(options.database, verified);
       options.database.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'management_config_saved','event_catalog',?,?,?)").run(verified.eventId, verified.eventId, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, gitCommitId: commitId ?? null }), new Date().toISOString());
-      return { catalog: verified, updatedAt: record.updatedAt, gitCommitId: commitId ?? null };
+      return { catalog: verified, catalogVersion: catalogVersion(record.catalogJson), updatedAt: record.updatedAt, gitCommitId: commitId ?? null };
     } catch (error) { return failure(reply, error); }
+    });
+    managementConfigSaveQueue = run.then(() => undefined, () => undefined);
+    return run;
   });
 }

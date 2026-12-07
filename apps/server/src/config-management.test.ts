@@ -120,6 +120,35 @@ describe("認証オフ時の管理画面設定", () => {
     expect(saved.json().catalog.products[0].name).toBe("認証オフで更新した商品");
   });
 
+  it("古い版からの保存は409で拒否し、先発の編集（年齢確認含む）を保持する", async () => {
+    const { app } = await noAuthFixture();
+    const loaded = await app.inject({ method: "GET", url: "/api/v1/events/demo-event-large/management-config" });
+    const baseVersion = loaded.json().catalogVersion as string;
+    expect(baseVersion).toMatch(/^[0-9a-f]{64}$/);
+    const first = structuredClone(loaded.json().catalog);
+    first.products[0].ageCheck = "20";
+    const stale = structuredClone(loaded.json().catalog);
+    stale.products[0].priceInclTax = 999;
+    const saved = await app.inject({ method: "PUT", url: "/api/v1/events/demo-event-large/management-config", payload: { catalog: first, baseVersion } });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().catalogVersion).not.toBe(baseVersion);
+    const conflict = await app.inject({ method: "PUT", url: "/api/v1/events/demo-event-large/management-config", payload: { catalog: stale, baseVersion } });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json().error.code).toBe("CONFIG_CONFLICT");
+    const after = await app.inject({ method: "GET", url: "/api/v1/events/demo-event-large/management-config" });
+    expect(after.json().catalog.products[0].ageCheck).toBe("20");
+    expect(after.json().catalog.products[0].priceInclTax).not.toBe(999);
+    // 同じ版からの同時PUTは片方だけ成功する
+    const v2 = after.json().catalogVersion as string;
+    const a = structuredClone(after.json().catalog); a.products[0].name = "同時A";
+    const b = structuredClone(after.json().catalog); b.products[1].name = "同時B";
+    const [ra, rb] = await Promise.all([
+      app.inject({ method: "PUT", url: "/api/v1/events/demo-event-large/management-config", payload: { catalog: a, baseVersion: v2 } }),
+      app.inject({ method: "PUT", url: "/api/v1/events/demo-event-large/management-config", payload: { catalog: b, baseVersion: v2 } }),
+    ]);
+    expect([ra.statusCode, rb.statusCode].sort()).toEqual([200, 409]);
+  });
+
   it("認証オフでも未登録商品一覧を取得できる", async () => {
     const { app } = await noAuthFixture();
     const response = await app.inject({ method: "GET", url: "/api/v1/events/demo-event-large/unregistered-products" });
