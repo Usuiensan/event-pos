@@ -574,6 +574,40 @@ describe("durable checkout API", () => {
     expect(db.prepare("SELECT COUNT(*) AS count FROM transactions").get()).toMatchObject({ count: 1 });
   });
 
+  it("0円の支払行を拒否し、合計0円の現金会計だけは確定できる（F-180）", async () => {
+    const { app, db } = makeApp(); await installCatalog(app);
+    let draft = await startDraft(app, "register-zero-payment"); draft = await addLine(app, draft);
+    const zero = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/payments`, headers: { "if-match": String(draft.version) }, payload: { kind: "credit", amountYen: 0 } });
+    expect(zero.statusCode).toBe(400); expect(zero.json().error.code).toBe("INVALID_PAYMENT");
+    expect(db.prepare("SELECT COUNT(*) AS count FROM draft_payments WHERE draft_id=?").get(draft.draftId)).toMatchObject({ count: 0 });
+
+    const zeroApp = makeApp().app;
+    const product = { ...catalog.products[0]!, priceInclTax: 0 };
+    await installCatalog(zeroApp, { ...catalog, products: [product, ...catalog.products.slice(1)], autoDiscountRules: [] });
+    let zeroTotal = await startDraft(zeroApp, "register-zero-total"); zeroTotal = await addLine(zeroApp, zeroTotal);
+    expect(zeroTotal.calculation.totalYen).toBe(0);
+    zeroTotal = await addPayment(zeroApp, zeroTotal, "cash", 0, 0);
+    expect((await finalize(zeroApp, zeroTotal, "zero-total-cash")).statusCode).toBe(201);
+  });
+
+  it("現金支払を分けても釣銭合計が10,000円以上なら登録・確定できない（F-181）", async () => {
+    const { app, db } = makeApp();
+    const product = { ...catalog.products[0]!, priceInclTax: 300 };
+    await installCatalog(app, { ...catalog, products: [product, ...catalog.products.slice(1)], autoDiscountRules: [] });
+    let draft = await startDraft(app, "register-split-change"); draft = await addLine(app, draft);
+    draft = await addPayment(app, draft, "cash", 100, 10_099);
+    const second = await app.inject({ method: "POST", url: `/api/v1/sale-drafts/${draft.draftId}/payments`, headers: { "if-match": String(draft.version) }, payload: { kind: "cash", amountYen: 200, tenderedYen: 10_199 } });
+    expect(second.statusCode).toBe(422); expect(second.json().error.code).toBe("CHANGE_LIMIT_EXCEEDED");
+    expect(db.prepare("SELECT COUNT(*) AS count FROM draft_payments WHERE draft_id=?").get(draft.draftId)).toMatchObject({ count: 1 });
+
+    // 旧下書きに分割釣銭が残っている場合も確定時に拒否する。
+    db.prepare("INSERT INTO draft_payments (payment_id,draft_id,sequence,kind,amount_yen,tendered_yen,change_yen,created_at) VALUES ('legacy-split-change',?,2,'cash',200,10199,9999,?)").run(draft.draftId, new Date().toISOString());
+    const restored = (await app.inject(`/api/v1/sale-drafts/${draft.draftId}`)).json();
+    const response = await finalize(app, restored, "split-change-legacy");
+    expect(response.statusCode).toBe(422); expect(response.json().error.code).toBe("CHANGE_LIMIT_EXCEEDED");
+    expect(db.prepare("SELECT COUNT(*) AS count FROM transactions").get()).toMatchObject({ count: 0 });
+  });
+
   it("少額の支払い行が残った下書きへ残額を追加して確定でき、不足分はエラーに表示される", async () => {
     const { app, db } = makeApp();
     const product = { ...catalog.products[0]!, priceInclTax: 500 };
