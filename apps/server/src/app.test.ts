@@ -188,7 +188,7 @@ describe("server foundation", () => {
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId: "cash-1", eventId: "event-1", businessDate: "2026-08-02", cashboxId: "box-1" } })).json()).toMatchObject({ cashboxId: "box-1", state: "preparing" });
     const opening = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/cash-1/checks/opening", payload: { counted: [{ denomination: 1000, quantity: 1 }] } });
     expect(opening.json().printJobId).toEqual(expect.any(String));
-    await app.inject({ method: "POST", url: "/api/v1/cash-sessions/cash-1/movements", payload: { type: "sale", amountYen: 500, reason: "test sale", idempotencyKey: "sale-1" } });
+    await app.inject({ method: "POST", url: "/api/v1/cash-sessions/cash-1/movements", payload: { type: "pay_in", amountYen: 500, reason: "追加準備金", idempotencyKey: "pay-in-1" } });
     const interim = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/cash-1/checks/interim", payload: { counted: [{ denomination: 1000, quantity: 1 }, { denomination: 500, quantity: 1 }] } });
     expect(interim.statusCode).toBe(201); expect(interim.json()).toMatchObject({ theoreticalYen: 1500, countedYen: 1500, differenceYen: 0 });
     const closing = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/cash-1/checks/closing", payload: { counted: [{ denomination: 1000, quantity: 1 }, { denomination: 500, quantity: 1 }], carryoverYen: 1000 } });
@@ -211,7 +211,7 @@ describe("server foundation", () => {
     const app = buildApp({ database: openDatabase() }); apps.push(app);
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId: "s1", eventId: "e1", businessDate: "2026-08-02" } })).statusCode).toBe(201);
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/s1/checks/opening", payload: { counted: [{ denomination: 1000, quantity: 1 }] } })).statusCode).toBe(201);
-    const movement = { type: "sale", amountYen: 100, reason: "sale", idempotencyKey: "same" };
+    const movement = { type: "pay_in", amountYen: 100, reason: "追加準備金", idempotencyKey: "same" };
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/s1/movements", payload: movement })).statusCode).toBe(201);
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/s1/movements", payload: { ...movement, amountYen: 200 } })).statusCode).toBe(409);
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/s1/checks/closing", payload: { counted: [{ denomination: 1000, quantity: 1 }], carryoverYen: 1000 } })).statusCode).toBe(201);
@@ -230,17 +230,28 @@ describe("server foundation", () => {
     expect(database.prepare("SELECT COUNT(*) AS count FROM cash_movements WHERE session_id='s2'").get()).toEqual({ count: 1 });
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/s2/movements", payload: { ...movement, amountYen: 200 } })).statusCode).toBe(409);
   });
+  it("入出金の不正な種別を拒否し台帳と理論現金を変えない（F-183）", async () => {
+    const database = openDatabase(); const app = buildApp({ database }); apps.push(app);
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId: "s3", eventId: "e1", businessDate: "2026-08-02" } })).statusCode).toBe(201);
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/s3/checks/opening", payload: { counted: [{ denomination: 1000, quantity: 1 }] } })).statusCode).toBe(201);
+    for (const [index, type] of ["bogus", "sale", "return", null, undefined].entries()) {
+      const response = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/s3/movements", payload: { type, amountYen: 100, reason: "不正種別", idempotencyKey: `bad-type-${index}` } });
+      expect(response.statusCode).toBe(400);
+    }
+    expect(database.prepare("SELECT COUNT(*) AS count FROM cash_movements WHERE session_id='s3'").get()).toEqual({ count: 0 });
+    expect((await app.inject({ method: "GET", url: "/api/v1/cash-sessions/s3" })).json()).toMatchObject({ theoreticalYen: 1000 });
+  });
   it("restores cash session, ledger, check, and closed state after SQLite reopen", async () => {
     const databasePath = "./.cash-persistence-test.sqlite";
     rmSync(databasePath, { force: true }); rmSync(`${databasePath}-wal`, { force: true }); rmSync(`${databasePath}-shm`, { force: true });
     const database = openDatabase(databasePath); const app = buildApp({ database }); apps.push(app);
     await app.inject({ method: "POST", url: "/api/v1/cash-sessions", payload: { sessionId: "persist-1", eventId: "e1", businessDate: "2026-08-02" } });
     await app.inject({ method: "POST", url: "/api/v1/cash-sessions/persist-1/checks/opening", payload: { counted: [{ denomination: 1000, quantity: 1 }], actorId: "staff-1", terminalId: "register-1" } });
-    await app.inject({ method: "POST", url: "/api/v1/cash-sessions/persist-1/movements", payload: { type: "sale", amountYen: 500, reason: "sale", idempotencyKey: "persist-sale", actorId: "staff-1", terminalId: "register-1" } });
+    await app.inject({ method: "POST", url: "/api/v1/cash-sessions/persist-1/movements", payload: { type: "pay_in", amountYen: 500, reason: "追加準備金", idempotencyKey: "persist-pay-in", actorId: "staff-1", terminalId: "register-1" } });
     await app.inject({ method: "POST", url: "/api/v1/cash-sessions/persist-1/checks/closing", payload: { counted: [{ denomination: 1000, quantity: 1 }, { denomination: 500, quantity: 1 }], carryoverYen: 1000 } });
     await app.close(); apps.splice(apps.indexOf(app), 1);
     const reopenedDatabase = openDatabase(databasePath); const app2 = buildApp({ database: reopenedDatabase }); apps.push(app2);
-    const replay = await app2.inject({ method: "POST", url: "/api/v1/cash-sessions/persist-1/movements", payload: { type: "sale", amountYen: 500, reason: "sale", idempotencyKey: "persist-sale" } });
+    const replay = await app2.inject({ method: "POST", url: "/api/v1/cash-sessions/persist-1/movements", payload: { type: "pay_in", amountYen: 500, reason: "追加準備金", idempotencyKey: "persist-pay-in" } });
     // 精算後でも、同じキーの再送は記録済みの結果を返し二重記録しない（F-073。saveCashCheck と同じ照合順序）
     expect(replay.statusCode).toBe(201);
     expect(reopenedDatabase.prepare("SELECT COUNT(*) AS count FROM cash_movements WHERE session_id='persist-1'").get()).toEqual({ count: 1 });

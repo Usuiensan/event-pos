@@ -466,7 +466,9 @@ export const saveSaleTransaction = (db: PosDatabase, sale: SaleTransaction) => s
 export const saveReturnTransaction = (db: PosDatabase, sale: SaleTransaction) => saveCashTransaction(db, sale, "return");
 
 export function saveCashMovement(db: PosDatabase, movement: CashMovement): CashMovement {
-  if (!Number.isSafeInteger(movement.amountYen) || movement.amountYen <= 0 || !movement.reason.trim()) throw new Error("現金移動が不正です");
+  // 入出金経路は pay_in / pay_out のみ。sale / return は取引経路で記録し、
+  // 不正な種別は理論現金の符号判定（sale・pay_in 以外は出金扱い）に紛れ込ませない（F-183）。
+  if ((movement.type !== "pay_in" && movement.type !== "pay_out") || !Number.isSafeInteger(movement.amountYen) || movement.amountYen <= 0 || typeof movement.reason !== "string" || !movement.reason.trim()) throw new Error("現金移動が不正です");
   // 冪等照合はセッション状態チェックより先に行う（saveCashCheck と同じ順序）。
   // 保存後に応答を失い、その間に精算された場合でも、同じキーの再送は記録済みの
   // 結果を返し、状態エラーで再試行不能にならない。
