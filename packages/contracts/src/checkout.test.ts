@@ -14,6 +14,7 @@ describe("server-side sale calculation", () => {
   it("rejects over-100% rates and amount discounts above the target", () => {
     expect(() => calculateSale([line({ manualDiscount: { kind: "rate", value: 101 } })])).toThrow(SaleCalculationError);
     expect(() => calculateSale([line({ manualDiscount: { kind: "amount", value: 111 } })])).toThrow("対象額");
+    expect(() => calculateSale([line({ manualDiscount: { kind: "bogus", value: 10 } as never })])).toThrow(SaleCalculationError);
   });
 
   it("applies an automatic discount without reusing quantity tokens", () => {
