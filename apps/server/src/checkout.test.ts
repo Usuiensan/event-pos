@@ -819,6 +819,15 @@ describe("durable checkout API", () => {
     expect(overRate.statusCode).toBe(422);
     const overAmount = await app.inject({ method: "PATCH", url: `/api/v1/sale-drafts/${invalid.draftId}/lines/${lineId}`, headers: { "if-match": String(invalid.version) }, payload: { manualDiscount: { kind: "amount", value: 111 } } });
     expect(overAmount.statusCode).toBe(422);
+    for (const manualDiscount of [{ kind: "bogus", value: 10 }, { value: 10 }, { kind: null, value: 10 }]) {
+      const badKind = await app.inject({ method: "PATCH", url: `/api/v1/sale-drafts/${invalid.draftId}/lines/${lineId}`, headers: { "if-match": String(invalid.version) }, payload: { quantity: 5, manualDiscount } });
+      expect(badKind.statusCode).toBe(422);
+      expect(badKind.json()).toMatchObject({ error: { code: "INVALID_MANUAL_DISCOUNT" } });
+    }
+    const unchanged = (await app.inject({ method: "GET", url: `/api/v1/sale-drafts/${invalid.draftId}` })).json();
+    expect(unchanged.version).toBe(invalid.version);
+    expect(unchanged.lines[0]).toMatchObject({ quantity: 1 });
+    expect(unchanged.lines[0].manualDiscount).toBeUndefined();
   });
 
   it("同一の商品条件だけを同じ明細へ加算し、計算結果を更新する", async () => {
