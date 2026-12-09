@@ -6,6 +6,15 @@ describe("cash counting", () => {
     const check = createCashCheck({ sessionId: "s1", kind: "opening", theoreticalYen: 1000, counted: [{ denomination: 500, quantity: 1 }, { denomination: 100, quantity: 4 }] });
     expect(check.countedYen).toBe(900); expect(check.differenceYen).toBe(-100);
   });
+  it("実査額と過不足は安全な整数円の上限まで記録できる", () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const check = (counted: Parameters<typeof createCashCheck>[0]["counted"], theoreticalYen = 0) =>
+      createCashCheck({ sessionId: "s1", kind: "interim", theoreticalYen, counted });
+    expect(check([{ denomination: 1, quantity: max }])).toMatchObject({ countedYen: max, differenceYen: max });
+    expect(() => check([{ denomination: 5, quantity: max }])).toThrow();
+    expect(() => check([{ denomination: 1, quantity: max }, { denomination: 5, quantity: 1 }])).toThrow();
+    expect(() => check([{ denomination: 1, quantity: max }], -1)).toThrow();
+  });
   it("rejects duplicate denominations and negative quantities", () => {
     expect(() => createCashCheck({ sessionId: "s1", kind: "closing", theoreticalYen: 0, counted: [{ denomination: 100, quantity: 1 }, { denomination: 100, quantity: 1 }] })).toThrow();
     expect(() => createCashCheck({ sessionId: "s1", kind: "closing", theoreticalYen: 0, counted: [{ denomination: 100, quantity: -1 }] })).toThrow();
