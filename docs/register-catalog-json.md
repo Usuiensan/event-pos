@@ -144,13 +144,19 @@
 
 ## APIで更新する場合
 
-管理用の更新経路では、JSON本文を次のAPIへ送信します。`eventId`のパスとJSON内の`eventId`は一致させてください。
+担当者が登録済みで認証が有効な場合は、対象イベントの管理者でサインオンし、取得したセッションCookieとCSRFトークンを送ります。以下は `$session` にサインオン時のPowerShell Webセッション、`$actor` に応答の `actor` を保存した例です。
+
+JSON本文を次のAPIへ送信します。`eventId`のパスとJSON内の`eventId`は一致させてください。
 
 ```powershell
+$signIn = @{ eventId = "event-2026-08-03"; responsibleNumber = "001"; terminalId = "register-1" }
+$actor = (Invoke-RestMethod -Method Post -Uri "https://pos.example/api/v1/auth/sessions" `
+  -SessionVariable session -ContentType "application/json" -Body ($signIn | ConvertTo-Json)).actor
 $json = Get-Content -Raw -Encoding UTF8 .\catalog.json
 Invoke-RestMethod -Method Put `
   -Uri "https://pos.example/api/v1/events/event-2026-08-03/catalog" `
   -ContentType "application/json; charset=utf-8" `
+  -WebSession $session -Headers @{ "x-csrf-token" = $actor.csrfToken } `
   -Body $json
 ```
 

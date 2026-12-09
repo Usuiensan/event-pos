@@ -28,10 +28,11 @@ pnpm catalog build .\event-config\demo --out .\dist\event-catalog.json
 
 ## 開局前の再読み込み
 
-POSサーバー環境の`POS_EVENT_CONFIG_DIR`に対象ディレクトリを指定する。管理者は次のAPIでYAMLを再検証し、SQLite統合カタログを更新する。
+POSサーバー環境の`POS_EVENT_CONFIG_DIR`に対象ディレクトリを指定する。認証有効時は[管理者のサインオン例](register-catalog-json.md#apiで更新する場合)のイベントIDを対象イベントに合わせ、取得したセッションとCSRFトークンを使う。管理者は次のAPIでYAMLを再検証し、SQLite統合カタログを更新する。
 
 ```powershell
 Invoke-RestMethod -Method Post `
+  -WebSession $session -Headers @{ "x-csrf-token" = $actor.csrfToken } `
   -Uri "https://pos.example/api/v1/events/demo-event-large/catalog/reload"
 ```
 

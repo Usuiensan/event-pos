@@ -37,7 +37,7 @@ pnpm --filter @event-pos/server dev
 pnpm --filter @event-pos/register-web dev
 ```
 
-`pnpm check` はbuild、typecheck、workspace test、PrinterHost smoke testを実行します。
+`pnpm check` はビルド、型チェック、各ワークスペースのテスト、USB起動セットのDB・LAN・ドロアーテスト、PrinterHostのビルド版と配布版のスモークテストを実行します。
 
 ## Docker
 
