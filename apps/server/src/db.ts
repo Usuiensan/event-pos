@@ -254,7 +254,9 @@ export function reopenCashSession(db: PosDatabase, sessionId: string, reason: st
 export function findCashCheckByRequestKey(db: PosDatabase, requestKey: string, expected: { sessionId: string; kind: CashCheck["kind"]; counted: CashCheck["counted"]; carryoverYen?: number }): (CashCheck & { printJobId: string; backupArtifact?: BackupArtifactRecord }) | undefined {
   const existing = db.prepare("SELECT * FROM cash_checks WHERE request_key=?").get(requestKey) as Record<string, unknown> | undefined;
   if (!existing) return undefined;
-  if (existing.session_id !== expected.sessionId || existing.kind !== expected.kind || existing.counted_json !== JSON.stringify(expected.counted) || Number(existing.carryover_yen) !== (expected.carryoverYen ?? 0)) throw new Error("idempotency key payload mismatch");
+  // 実査は金種ごとの枚数で照合する（行の順序・同金種の分割は同じ内容として扱う。F-187）。
+  const canonicalCounted = (counted: CashCheck["counted"]) => { const byDenomination = new Map<number, number>(); for (const row of counted ?? []) byDenomination.set(row.denomination, (byDenomination.get(row.denomination) ?? 0) + row.quantity); return JSON.stringify([...byDenomination.entries()].filter(([, quantity]) => quantity !== 0).sort((a, b) => a[0] - b[0])); };
+  if (existing.session_id !== expected.sessionId || existing.kind !== expected.kind || canonicalCounted(JSON.parse(String(existing.counted_json)) as CashCheck["counted"]) !== canonicalCounted(expected.counted) || Number(existing.carryover_yen) !== (expected.carryoverYen ?? 0)) throw new Error("idempotency key payload mismatch");
   const checkId = Number(existing.id);
   const restored: CashCheck = { sessionId: String(existing.session_id), kind: String(existing.kind) as CashCheck["kind"], counted: JSON.parse(String(existing.counted_json)) as CashCheck["counted"], theoreticalYen: Number(existing.theoretical_yen), carryoverYen: Number(existing.carryover_yen), countedYen: Number(existing.counted_yen), differenceYen: Number(existing.difference_yen), ...(existing.actor_id ? { actorId: String(existing.actor_id) } : {}), ...(existing.terminal_id ? { terminalId: String(existing.terminal_id) } : {}), createdAt: String(existing.created_at) };
   const findPrintJob = db.prepare("SELECT job_id FROM print_jobs WHERE transaction_id=? ORDER BY created_at LIMIT 1");
@@ -446,15 +448,17 @@ function saveCashTransaction(db: PosDatabase, sale: SaleTransaction, movementTyp
   if (!session) throw new Error("cash session not found");
   if (session.state !== "open") throw new Error("cash session is closed");
   if (session.opening_yen === null) throw new Error("opening check is required");
-  const existing = db.prepare("SELECT transaction_id, session_id, total_yen, created_at FROM transactions WHERE idempotency_key = ?").get(sale.idempotencyKey) as { transaction_id: string; session_id: string; total_yen: number; created_at: string } | undefined;
+  // 冪等照合は金額だけでなく取引IDと種別（売上／返金）まで含める（F-186）。
+  // 種別は現金移動行を正とする（旧記録は transactions.type が既定の sale のまま返金も残るため）。
+  const existing = db.prepare("SELECT t.transaction_id, t.session_id, t.total_yen, t.created_at, m.type AS movement_type FROM transactions t LEFT JOIN cash_movements m ON m.idempotency_key = 'tx:' || t.idempotency_key WHERE t.idempotency_key = ?").get(sale.idempotencyKey) as { transaction_id: string; session_id: string; total_yen: number; created_at: string; movement_type: string | null } | undefined;
   if (existing) {
-    if (existing.session_id !== sale.sessionId || existing.total_yen !== sale.amountYen) throw new Error("idempotency key payload mismatch");
+    if (existing.session_id !== sale.sessionId || existing.total_yen !== sale.amountYen || existing.transaction_id !== sale.transactionId || (existing.movement_type !== null && existing.movement_type !== movementType)) throw new Error("idempotency key payload mismatch");
     return { transactionId: existing.transaction_id, sessionId: existing.session_id, amountYen: existing.total_yen, createdAt: existing.created_at };
   }
   const createdAt = new Date().toISOString();
   db.exec("BEGIN;");
   try {
-    db.prepare("INSERT INTO transactions (transaction_id, session_id, total_yen, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?)").run(sale.transactionId, sale.sessionId, sale.amountYen, sale.idempotencyKey, createdAt);
+    db.prepare("INSERT INTO transactions (transaction_id, session_id, total_yen, idempotency_key, created_at, type) VALUES (?, ?, ?, ?, ?, ?)").run(sale.transactionId, sale.sessionId, sale.amountYen, sale.idempotencyKey, createdAt, movementType);
     db.prepare("INSERT INTO cash_movements (session_id, type, amount_yen, transaction_id, reason, idempotency_key, actor_id, terminal_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(sale.sessionId, movementType, sale.amountYen, sale.transactionId, sale.reason, `tx:${sale.idempotencyKey}`, sale.actorId ?? null, sale.terminalId ?? null, createdAt);
     db.prepare("INSERT INTO audit_log (event_id, action, entity_type, entity_id, detail_json, created_at) VALUES (?, ?, 'transaction', ?, ?, ?)").run(session.event_id, movementType, sale.transactionId, JSON.stringify({ sessionId: sale.sessionId, amountYen: sale.amountYen, actorId: sale.actorId, terminalId: sale.terminalId }), createdAt);
     db.exec("COMMIT;");
