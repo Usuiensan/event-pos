@@ -34,9 +34,10 @@ export type CheckoutRouteOptions = { database: PosDatabase; printQueue?: PrintQu
 
 function headerValue(value: string | string[] | undefined): string | undefined { return Array.isArray(value) ? value[0] : value; }
 export function ifMatch(headers: Record<string, string | string[] | undefined>): number {
-  const raw = headerValue(headers["if-match"])?.replace(/^W\//, "").replace(/^"|"$/g, "");
-  const version = Number(raw);
-  if (!raw || !Number.isSafeInteger(version) || version < 1) throw new CheckoutError(428, "IF_MATCH_REQUIRED", "If-Matchに販売ドラフトのversionが必要です");
+  const raw = headers["if-match"];
+  const match = typeof raw === "string" && /^(?:(?:W\/)?"(\d+)"|(\d+))$/.exec(raw);
+  const version = match ? Number(match[1] ?? match[2]) : NaN;
+  if (!Number.isSafeInteger(version) || version < 1) throw new CheckoutError(428, "IF_MATCH_REQUIRED", "If-Matchに販売ドラフトのversionが必要です");
   return version;
 }
 

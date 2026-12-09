@@ -141,7 +141,7 @@ describe("保留・呼戻しと顧客画面", () => {
     });
     const displayed = (await addLine(started.version)).json<SaleDraftDto>();
     expect(displayed).toMatchObject({ version: 2, calculation: { totalYen: 500 } });
-    const updated = await addLine(displayed.version);
+    const updated = await app.inject({ method: "POST", url: `${draftUrl}/lines`, headers: { "if-match": `"${displayed.version}"` }, payload: { productCode: product.productCode } });
     expect(updated.statusCode).toBe(201);
     const latest = updated.json<SaleDraftDto>();
     const ageRequest = await app.inject({
@@ -165,7 +165,7 @@ describe("保留・呼戻しと顧客画面", () => {
     const stale = await park(String(displayed.version));
     expect(stale.statusCode).toBe(409);
     expect(stale.json().error.code).toBe("DRAFT_VERSION_CONFLICT");
-    for (const version of [undefined, "invalid"]) {
+    for (const version of [undefined, "invalid", "0", "9007199254740992", "+3", "3.0", "3e0", "0x3", '"3', '3"', "W/3", "3, 3"]) {
       const rejected = await park(version);
       expect(rejected.statusCode).toBe(428);
       expect(rejected.json().error.code).toBe("IF_MATCH_REQUIRED");
@@ -178,7 +178,7 @@ describe("保留・呼戻しと顧客画面", () => {
     expect(audits.all()).toEqual([]);
     expect((await app.inject(ageStatusUrl)).json().ageConfirmation).toEqual(beforeAge);
 
-    const parked = await park(String(latest.version));
+    const parked = await park(`W/"${latest.version}"`);
     expect(parked.statusCode).toBe(201);
     const { draftId, printJobId } = parked.json();
     expect(draftId).toBe(started.draftId);
