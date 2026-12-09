@@ -42,8 +42,8 @@ export function findAuthActor(db: PosDatabase, request: RequestLike): AuthActor 
     FROM staff_auth_sessions s JOIN event_staff_assignments a
       ON a.event_id=s.event_id AND a.responsible_number=s.responsible_number AND a.staff_id=s.staff_id
     WHERE s.token_sha256=? AND s.revoked_at IS NULL AND s.created_at>?
-      AND a.active=1 AND (a.valid_until IS NULL OR a.valid_until>?)`)
-    .get(sha256(token), issuedAfter, currentTime);
+      AND a.active=1 AND a.valid_from<=? AND (a.valid_until IS NULL OR a.valid_until>?)`)
+    .get(sha256(token), issuedAfter, currentTime, currentTime);
   return row ? { authSessionId: String(row.auth_session_id), staffId: String(row.staff_id), eventId: String(row.event_id), responsibleNumber: String(row.responsible_number), displayName: String(row.display_name), role: row.role as StaffRole, terminalId: String(row.terminal_id), csrfToken: String(row.csrf_token) } : undefined;
 }
 

@@ -20,9 +20,9 @@ const catalog = {
   ],
 };
 
-async function setupAuth() {
+async function setupAuth(eventConfigDirectory?: string) {
   const database = openDatabase();
-  const app = buildApp({ database, requireAuth: true });
+  const app = buildApp({ database, requireAuth: true, ...(eventConfigDirectory ? { eventConfigDirectory } : {}) });
   apps.push(app);
   const saved = await app.inject({ method: "PUT", url: "/api/v1/events/e1/catalog", payload: catalog });
   expect(saved.statusCode, saved.body).toBe(200);
@@ -101,11 +101,49 @@ describe("既存の認証セッション", () => {
     expect((await app.inject({ url: sessionUrl, headers: initialAdmin })).json().actor.role).toBe("admin");
   });
 
+  it("既存カタログの更新と再読込には対象イベントの管理者が必要", async () => {
+    const { app } = await setupAuth(".");
+    const other = await signInForTest(app, { eventId: "e2", responsibleNumber: "001", terminalId: "register-2" });
+    const before = (await app.inject(catalogUrl)).json();
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: other, payload: catalog })).statusCode).toBe(403);
+    expect((await app.inject({ method: "POST", url: catalogUrl + "/reload", headers: other })).statusCode).toBe(403);
+    expect((await app.inject(catalogUrl)).json()).toEqual(before);
+  });
+
+  it("担当者の保存が失敗したときはカタログと在庫も元に戻す", async () => {
+    const { app, database, admin } = await setupAuth();
+    const readCatalog = async () => (await app.inject({ url: catalogUrl, headers: admin })).json();
+    const before = await readCatalog();
+    const balances = database.prepare("SELECT * FROM inventory_balances WHERE event_id='e1'");
+    const beforeBalances = balances.all();
+    database.exec("CREATE TRIGGER fail_staff BEFORE UPDATE ON event_staff_assignments BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    const products = catalog.products.map(product => ({ ...product, inventory: { openingQuantity: 42 } }));
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: { ...catalog, products } })).statusCode).toBe(400);
+    expect(await readCatalog()).toEqual(before);
+    expect(balances.all()).toEqual(beforeBalances);
+  });
+
   it("担当者を変えずにカタログを保存しても既存セッションは継続する", async () => {
     const { app, admin, operator, manager } = await setupAuth();
     expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: catalog })).statusCode).toBe(200);
     for (const headers of [admin, operator, manager]) {
       expect((await app.inject({ url: sessionUrl, headers })).statusCode).toBe(200);
+    }
+  });
+
+  it("既存セッションは担当者の有効開始時刻から利用できる", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { app, database, operator } = await setupAuth();
+      const startsAt = Date.now() + 60_000;
+      database.prepare("UPDATE event_staff_assignments SET valid_from=? WHERE event_id='e1' AND responsible_number='002'")
+        .run(new Date(startsAt).toISOString());
+      vi.setSystemTime(startsAt - 1);
+      expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(401);
+      vi.setSystemTime(startsAt);
+      expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(200);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

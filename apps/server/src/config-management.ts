@@ -4,9 +4,9 @@ import { promisify } from "node:util";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { buildCatalog, writeCatalog } from "@event-pos/catalog-config";
 import { exportEventCatalog, importEventCatalog, taxCategories, taxRateForCategory, type EventCatalog, type ProductDefinition, type TaxCategory } from "@event-pos/contracts";
-import { getCatalog, saveCatalog, saveCatalogInTransaction, type PosDatabase } from "./db.js";
+import { getCatalog, saveCatalogInTransaction, type PosDatabase } from "./db.js";
 import { validateCatalogPrintability } from "./catalog-printability.js";
-import { assertStaffChangeKeepsAdmin, getOpenBusinessSession, synchronizeCatalogStaff } from "./business-store.js";
+import { assertStaffChangeKeepsAdmin, getOpenBusinessSession, saveCatalogWithStaff, synchronizeCatalogStaff } from "./business-store.js";
 import type { RealtimeHub } from "./realtime.js";
 import { CheckoutError, immediate } from "./checkout-store.js";
 import { AuthError, requireAuthActor } from "./auth.js";
@@ -167,8 +167,7 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
       await writeCatalog(options.configDirectory, next);
       const verified = await buildCatalog(options.configDirectory);
       const commitId = options.configRepository ? await commitConfig(options.configRepository, options.configDirectory, actor.responsibleNumber) : undefined;
-      const record = saveCatalog(options.database, verified.eventId, exportEventCatalog(verified), "product_corrected");
-      synchronizeCatalogStaff(options.database, verified);
+      const record = saveCatalogWithStaff(options.database, verified, "product_corrected");
       options.database.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'product_corrected','product',?,?,?)").run(verified.eventId, product.productCode, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, businessSessionId: session.businessSessionId, product }), new Date().toISOString());
       options.realtimeHub?.notifyAll({ type: "catalog.changed", eventId: verified.eventId });
       return { product: verified.products.find((item) => item.productCode === product.productCode), updatedAt: record.updatedAt, gitCommitId: commitId ?? null };
@@ -311,8 +310,7 @@ export function registerConfigManagementRoutes(app: FastifyInstance, options: Co
       await writeCatalog(options.configDirectory, catalog);
       const verified = await buildCatalog(options.configDirectory);
       const commitId = options.configRepository ? await commitConfig(options.configRepository, options.configDirectory, actor.responsibleNumber) : undefined;
-      const record = saveCatalog(options.database, verified.eventId, exportEventCatalog(verified));
-      synchronizeCatalogStaff(options.database, verified);
+      const record = saveCatalogWithStaff(options.database, verified);
       options.database.prepare("INSERT INTO audit_log(event_id,action,entity_type,entity_id,detail_json,created_at) VALUES (?,'management_config_saved','event_catalog',?,?,?)").run(verified.eventId, verified.eventId, JSON.stringify({ actorId: actor.staffId, responsibleNumber: actor.responsibleNumber, gitCommitId: commitId ?? null }), new Date().toISOString());
       return { catalog: verified, catalogVersion: catalogVersion(record.catalogJson), updatedAt: record.updatedAt, gitCommitId: commitId ?? null };
     } catch (error) { return failure(reply, error); }

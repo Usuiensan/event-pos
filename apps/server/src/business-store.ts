@@ -1,5 +1,5 @@
-import type { EventCatalog, StaffMember } from "@event-pos/contracts";
-import type { PosDatabase } from "./db.js";
+import { exportEventCatalog, type EventCatalog, type StaffMember } from "@event-pos/contracts";
+import { saveCatalogInTransaction, type PosDatabase } from "./db.js";
 import { CheckoutError, immediate } from "./checkout-store.js";
 import { uuidV7 } from "./ids.js";
 
@@ -57,6 +57,14 @@ export function synchronizeCatalogStaff(db: PosDatabase, catalog: EventCatalog, 
   };
   if (db.isTransaction) synchronize();
   else immediate(db, synchronize);
+}
+
+export function saveCatalogWithStaff(db: PosDatabase, catalog: EventCatalog, action = "upsert") {
+  return immediate(db, () => {
+    const record = saveCatalogInTransaction(db, catalog.eventId, exportEventCatalog(catalog), action);
+    synchronizeCatalogStaff(db, catalog);
+    return record;
+  });
 }
 
 function businessFromRow(row: Record<string, unknown>): BusinessSessionDto {

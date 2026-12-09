@@ -239,7 +239,10 @@ it("定期刊行物のスキャン後はレジの明細・値引きと確定後�
 it("別端末から呼び戻した保留会計を再読込せず表示し、ローカルの呼戻しからも商品を追加できる（F-171・F-012・F-013）", async () => {
   const first = { productCode: "00000001", name: "確認用商品A", priceInclTax: 100, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" } satisfies ProductDefinition;
   const second = { ...first, productCode: "00000002", name: "確認用商品B", priceInclTax: 150 };
+  const now = Date.now();
+  vi.setSystemTime(now - 3_000);
   const { app, actor, catalog, businessSession, cashSession, appNode, headers } = await setup("002", [first, second]);
+  vi.useRealTimers();
   const { eventId } = catalog;
   const registerId = "register-1";
   const openDraft = () => checkoutApi.createDraft(registerId, {
@@ -263,7 +266,6 @@ it("別端末から呼び戻した保留会計を再読込せず表示し、ロ�
   const button = (label: string) => findButton(renderApp(appNode), label);
   let stop: void | (() => void) = undefined;
   try {
-    const now = Date.now();
     vi.setSystemTime(now - 2_000);
     const draftA = await openDraft();
     const lineA = await checkoutApi.addLine(draftA.draftId, draftA.version, first.productCode);
@@ -704,6 +706,7 @@ it.each([
     stopRestore = restore.run();
     stopAgeStatus = ageStatus.run();
     await vi.waitFor(() => expect(findButton(screen(), "次の取引")).toBeDefined());
+    if (reuseDraft && needsCheck) vi.setSystemTime(Date.now() + 2_000);
     let existing = reuseDraft ? await verify20(await createDraft()) : null;
     if (existing && needsCheck) {
       // 時計が戻っても、後から登録された18歳の不合格で再確認が必要になる。

@@ -1,7 +1,7 @@
 import { buildCatalog, writeCatalog } from "@event-pos/catalog-config";
-import { exportEventCatalog, type EventCatalog } from "@event-pos/contracts";
-import { assertStaffChangeKeepsAdmin, synchronizeCatalogStaff } from "./business-store.js";
-import { openDatabase, saveCatalog } from "./db.js";
+import type { EventCatalog } from "@event-pos/contracts";
+import { saveCatalogWithStaff } from "./business-store.js";
+import { openDatabase } from "./db.js";
 
 type UsbSetup = {
   eventId: string;
@@ -39,9 +39,7 @@ export async function initializeUsbDatabase(dbPath: string, configPath: string, 
   const verified = await buildCatalog(configPath);
   const db = openDatabase(dbPath);
   try {
-    assertStaffChangeKeepsAdmin(db, verified);
-    saveCatalog(db, eventId, exportEventCatalog(verified), "usb_kit_setup");
-    synchronizeCatalogStaff(db, verified);
+    saveCatalogWithStaff(db, verified, "usb_kit_setup");
   } finally {
     db.close();
   }
