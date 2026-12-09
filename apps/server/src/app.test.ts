@@ -287,6 +287,18 @@ describe("server foundation", () => {
     expect(result.statusCode).toBe(201);
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/transactions/sale", payload: { transactionId: "T-1", amountYen: 300, idempotencyKey: "tx-key" } })).statusCode).toBe(201);
     expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/transactions/sale", payload: { transactionId: "T-2", amountYen: 400, idempotencyKey: "tx-key" } })).statusCode).toBe(409);
+    // F-186: 同額でも別取引ID・別種別（返金）でのキー再利用は記録済み売上を返さず409
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/transactions/sale", payload: { transactionId: "T-2", amountYen: 300, idempotencyKey: "tx-key" } })).statusCode).toBe(409);
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/transactions/return", payload: { transactionId: "R-1", amountYen: 300, idempotencyKey: "tx-key" } })).statusCode).toBe(409);
+    const returned = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/transactions/return", payload: { transactionId: "R-1", amountYen: 300, idempotencyKey: "tx-return-key" } });
+    expect(returned.statusCode).toBe(201);
+    expect((await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/transactions/sale", payload: { transactionId: "T-3", amountYen: 300, idempotencyKey: "tx-return-key" } })).statusCode).toBe(409);
+    // F-187: 実査の金種順序・分割違いは同じ内容として記録済み点検を返す
+    const interim = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/checks/interim", headers: { "idempotency-key": "tx-interim" }, payload: { counted: [{ denomination: 1000, quantity: 1 }, { denomination: 100, quantity: 2 }] } });
+    expect(interim.statusCode).toBe(201);
+    const reordered = await app.inject({ method: "POST", url: "/api/v1/cash-sessions/tx-1/checks/interim", headers: { "idempotency-key": "tx-interim" }, payload: { counted: [{ denomination: 100, quantity: 1 }, { denomination: 1000, quantity: 1 }, { denomination: 100, quantity: 1 }] } });
+    expect(reordered.statusCode).toBe(201);
+    expect(reordered.json().countedYen).toBe(interim.json().countedYen);
   });
   it("records returns as negative cash movement with manager authorization", async () => {
     const app = buildApp({ database: openDatabase(), requireAuth: true }); apps.push(app);
