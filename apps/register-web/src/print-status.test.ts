@@ -24,7 +24,7 @@ describe("print status view", () => {
   it("完了画面は再印刷を同じIDで追い、元ジョブや前の会計の遅着応答を反映しない (F-119)", async () => {
     // 完了画面の effect を実行し、React の state 更新とタイマー、通信だけを置き換える。
     const source = readFileSync(new URL("./main.tsx", import.meta.url), "utf8");
-    const effect = stripTypeScriptTypes(source.match(/  useEffect\(\(\) => \{\n    const transactionId = serverDraft\?\.completedTransactionId;[\s\S]*?\}, \[serverDraft\?\.completedTransactionId[^\]]*\]\);/)![0]);
+    const effect = stripTypeScriptTypes(source.match(/  useEffect\(\(\) => \{\r?\n    const transactionId = serverDraft\?\.completedTransactionId;[\s\S]*?\}, \[serverDraft\?\.completedTransactionId[^\]]*\]\);/)![0]);
     type Completed = TransactionDto & { job: PrintJobDto | null };
     let completed: Completed | null = null;
     let tick = () => {};

@@ -38,7 +38,9 @@ let host;
 try {
   const pnpmCli = process.env.npm_execpath;
   if (!pnpmCli) throw new Error("pnpm経由でsmoke:deployを実行してください");
-  await run(process.execPath, [pnpmCli, "--filter", "@event-pos/printer-host", "deploy", deployDirectory, "--prod"]);
+  const args = ["--filter", "@event-pos/printer-host", "deploy", deployDirectory, "--prod"];
+  if (/\.[cm]?js$/i.test(pnpmCli)) await run(process.execPath, [pnpmCli, ...args]);
+  else await run(pnpmCli, args);
   await access(join(deployDirectory, "dist", "index.js"));
   await access(join(deployDirectory, "scripts", "windows-raw-spooler.ps1"));
   try { await access(join(deployDirectory, "src")); throw new Error("portable配布物へsrcが混入しています"); } catch (error) { if (error?.code !== "ENOENT") throw error; }
