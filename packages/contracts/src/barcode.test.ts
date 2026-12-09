@@ -13,4 +13,20 @@ describe("barcode parsing", () => {
     const result = parsePaymentSlipCode(`]C1${code}\r`);
     expect(result).toMatchObject({ ok: true, value: { issuerCode: "123451", amount: 12340, dueDate: { isoDate: "2025-01-31" } } });
   });
+  it.each([
+    ["240229", "2024-02-29"],
+    ["230229", null],
+    ["240431", null],
+    ["240001", null],
+    ["241300", null],
+    ["999999", "not-specified"],
+  ])("代理収納票の期限 %s を検証する", (date, expected) => {
+    const body = `91${"0".repeat(28)}${date}0000000`;
+    const code = body + calculateMod10CheckDigit(body);
+    const result = parsePaymentSlipCode(code);
+    if (expected === null) expect(result).toMatchObject({ ok: false, error: "支払期限を正しく解析できませんでした" });
+    else if (expected === "not-specified") expect(result).toMatchObject({ ok: true, value: { dueDate: { kind: "not-specified" } } });
+    else expect(result).toMatchObject({ ok: true, value: { dueDate: { isoDate: expected } } });
+    expect(parsePaymentSlipCode(body + (Number(code.at(-1)) + 1) % 10)).toMatchObject({ ok: false });
+  });
 });
