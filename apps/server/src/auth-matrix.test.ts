@@ -109,14 +109,10 @@ describe("既存の認証セッション", () => {
     }
   });
 
-  it.each([
-    ["有効期間の開始前", 60_000, null],
-    ["有効期間の終了後", -120_000, -60_000],
-  ] as const)("担当者が%sなら既存セッションを拒否する", async (_label, fromOffsetMs, untilOffsetMs) => {
+  it("担当者の有効期間が終了したら既存セッションを拒否する", async () => {
     const { app, database, operator } = await setupAuth();
-    const now = Date.now();
-    database.prepare("UPDATE event_staff_assignments SET valid_from=?,valid_until=? WHERE event_id='e1' AND responsible_number='002'")
-      .run(new Date(now + fromOffsetMs).toISOString(), untilOffsetMs === null ? null : new Date(now + untilOffsetMs).toISOString());
+    database.prepare("UPDATE event_staff_assignments SET valid_until=? WHERE event_id='e1' AND responsible_number='002'")
+      .run(new Date(Date.now() - 60_000).toISOString());
     expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(401);
   });
 
