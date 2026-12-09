@@ -1,6 +1,6 @@
 import type { EventCatalog, StaffMember } from "@event-pos/contracts";
 import type { PosDatabase } from "./db.js";
-import { CheckoutError } from "./checkout-store.js";
+import { CheckoutError, immediate } from "./checkout-store.js";
 import { uuidV7 } from "./ids.js";
 
 export type StaffRole = "operator" | "manager" | "admin";
@@ -32,21 +32,31 @@ export function assertStaffChangeKeepsAdmin(db: PosDatabase, catalog: EventCatal
 }
 
 export function synchronizeCatalogStaff(db: PosDatabase, catalog: EventCatalog, now = new Date().toISOString()): void {
-  assertStaffChangeKeepsAdmin(db, catalog, now);
-  const members = effectiveStaffMembers(catalog);
-  const activeNumbers = new Set<string>();
-  for (const member of members) {
-    activeNumbers.add(member.responsibleNumber);
-    const existing = db.prepare("SELECT assignment_id,staff_id FROM event_staff_assignments WHERE event_id=? AND responsible_number=?").get(catalog.eventId, member.responsibleNumber) as { assignment_id: string; staff_id: string } | undefined;
-    const staffId = existing?.staff_id ?? uuidV7();
-    if (!existing) db.prepare("INSERT INTO staff_members(staff_id,created_at) VALUES (?,?)").run(staffId, now);
-    db.prepare(`INSERT INTO event_staff_assignments(assignment_id,staff_id,event_id,responsible_number,display_name,role,valid_from,active)
-      VALUES (?,?,?,?,?,?,?,1)
-      ON CONFLICT(event_id,responsible_number) DO UPDATE SET display_name=excluded.display_name,role=excluded.role,active=1,valid_until=NULL`)
-      .run(existing?.assignment_id ?? uuidV7(), staffId, catalog.eventId, member.responsibleNumber, member.displayName, roleFor(member), now);
-  }
-  const assignments = db.prepare("SELECT responsible_number FROM event_staff_assignments WHERE event_id=? AND active=1").all(catalog.eventId) as Array<{ responsible_number: string }>;
-  for (const assignment of assignments) if (!activeNumbers.has(assignment.responsible_number)) db.prepare("UPDATE event_staff_assignments SET active=0,valid_until=? WHERE event_id=? AND responsible_number=?").run(now, catalog.eventId, assignment.responsible_number);
+  const synchronize = () => {
+    assertStaffChangeKeepsAdmin(db, catalog, now);
+    const configuredNumbers = catalog.staffMembers?.map((member) => member.responsibleNumber) ?? [];
+    // 管理者以外の001を外した場合は、初期管理者で補完する前に既存セッションを失効させる。
+    db.prepare(`UPDATE event_staff_assignments SET active=0,valid_until=?
+      WHERE event_id=? AND active=1 AND responsible_number NOT IN (SELECT value FROM json_each(?))
+        AND NOT (responsible_number='001' AND role='admin')`).run(now, catalog.eventId, JSON.stringify(configuredNumbers));
+    db.prepare(`UPDATE staff_auth_sessions AS s SET revoked_at=?,revoke_reason='staff_removed'
+      WHERE s.event_id=? AND s.revoked_at IS NULL AND EXISTS (
+        SELECT 1 FROM event_staff_assignments a
+        WHERE a.event_id=s.event_id AND a.responsible_number=s.responsible_number AND a.staff_id=s.staff_id AND a.active=0
+      )`).run(now, catalog.eventId);
+
+    for (const member of effectiveStaffMembers(catalog)) {
+      const existing = db.prepare("SELECT assignment_id,staff_id FROM event_staff_assignments WHERE event_id=? AND responsible_number=?").get(catalog.eventId, member.responsibleNumber) as { assignment_id: string; staff_id: string } | undefined;
+      const staffId = existing?.staff_id ?? uuidV7();
+      if (!existing) db.prepare("INSERT INTO staff_members(staff_id,created_at) VALUES (?,?)").run(staffId, now);
+      db.prepare(`INSERT INTO event_staff_assignments(assignment_id,staff_id,event_id,responsible_number,display_name,role,valid_from,active)
+        VALUES (?,?,?,?,?,?,?,1)
+        ON CONFLICT(event_id,responsible_number) DO UPDATE SET display_name=excluded.display_name,role=excluded.role,active=1,valid_until=NULL`)
+        .run(existing?.assignment_id ?? uuidV7(), staffId, catalog.eventId, member.responsibleNumber, member.displayName, roleFor(member), now);
+    }
+  };
+  if (db.isTransaction) synchronize();
+  else immediate(db, synchronize);
 }
 
 function businessFromRow(row: Record<string, unknown>): BusinessSessionDto {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
 import { openDatabase } from "./db.js";
 import { signInForTest } from "./test-support.js";
@@ -10,7 +10,7 @@ afterEach(async () => { for (const app of apps.splice(0)) await app.close(); });
 
 const catalog = {
   eventId: "e1",
-  products: [{ productCode: "00000101", name: "年齢なし", priceInclTax: 300, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale" }],
+  products: [{ productCode: "00000101", name: "年齢なし", priceInclTax: 300, taxRate: 10, taxCategory: "inclusive_10", saleState: "on_sale", inventory: { openingQuantity: 5 } }],
   quickEntries: [],
   staffMembers: [
     { responsibleNumber: "001", displayName: "管理者", role: "admin" },
@@ -20,20 +20,124 @@ const catalog = {
   ],
 };
 
-async function setup() {
+async function setupAuth() {
   const database = openDatabase();
   const app = buildApp({ database, requireAuth: true });
   apps.push(app);
-  await app.inject({ method: "PUT", url: "/api/v1/events/e1/catalog", payload: catalog });
+  const saved = await app.inject({ method: "PUT", url: "/api/v1/events/e1/catalog", payload: catalog });
+  expect(saved.statusCode, saved.body).toBe(200);
   const admin = await signInForTest(app, { eventId: "e1", responsibleNumber: "001", terminalId: "register-1" });
   const operator = await signInForTest(app, { eventId: "e1", responsibleNumber: "002", terminalId: "register-1" });
   const manager = await signInForTest(app, { eventId: "e1", responsibleNumber: "003", terminalId: "register-1" });
+  return { app, database, admin, operator, manager };
+}
+
+async function setup() {
+  const { app, database, admin, operator, manager } = await setupAuth();
   const business = await app.inject({ method: "POST", url: "/api/v1/business-sessions", headers: admin, payload: { eventId: "e1", businessDate: "2026-12-06" } });
   const prepared = await app.inject({ method: "POST", url: `/api/v1/business-sessions/${business.json().businessSessionId}/registers/register-1/prepare`, headers: admin, payload: {} });
   const cashSessionId = prepared.json().sessionId as string;
   await app.inject({ method: "POST", url: `/api/v1/cash-sessions/${encodeURIComponent(cashSessionId)}/checks/opening`, headers: admin, payload: { counted: [{ denomination: 10000, quantity: 1 }] } });
   return { app, database, admin, operator, manager, cashSessionId };
 }
+
+describe("既存の認証セッション", () => {
+  const catalogUrl = "/api/v1/events/e1/catalog";
+  const sessionUrl = "/api/v1/auth/session";
+  const withoutOperator = { ...catalog, staffMembers: catalog.staffMembers.filter((member) => member.responsibleNumber !== "002") };
+
+  it("降格後は在庫調整を拒否し、現在の役割と表示名で認証する", async () => {
+    const { app, admin, manager } = await setupAuth();
+    const adjust = (newOnHand: number) => app.inject({
+      method: "POST", url: "/api/v1/events/e1/inventory/adjustments", headers: manager,
+      payload: { productCode: "00000101", newOnHand, reason: "棚卸し" },
+    });
+    expect((await adjust(6)).statusCode).toBe(200);
+    const staffMembers = catalog.staffMembers.map((member) => member.responsibleNumber === "003"
+      ? { responsibleNumber: "003", role: "operator", displayName: "販売担当" }
+      : member);
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: { ...catalog, staffMembers } })).statusCode).toBe(200);
+    expect((await adjust(7)).statusCode).toBe(403);
+    const session = await app.inject({ url: sessionUrl, headers: manager });
+    expect(session.statusCode).toBe(200);
+    expect(session.json().actor).toMatchObject({ role: "operator", displayName: "販売担当" });
+  });
+
+  it("削除した担当者の既存セッションで営業を開始できない", async () => {
+    const { app, admin, operator } = await setupAuth();
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: withoutOperator })).statusCode).toBe(200);
+    const opened = await app.inject({
+      method: "POST", url: "/api/v1/business-sessions", headers: operator,
+      payload: { eventId: "e1", businessDate: "2026-12-06" },
+    });
+    expect(opened.statusCode).toBe(401);
+  });
+
+  it("同じ責任者番号を再登録しても削除前のセッションは復活しない", async () => {
+    const { app, admin, operator, manager } = await setupAuth();
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: withoutOperator })).statusCode).toBe(200);
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: catalog })).statusCode).toBe(200);
+    const newOperator = await signInForTest(app, { eventId: "e1", responsibleNumber: "002", terminalId: "register-1" });
+    expect((await app.inject({ url: sessionUrl, headers: newOperator })).statusCode).toBe(200);
+    expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(401);
+    expect((await app.inject({ url: sessionUrl, headers: manager })).statusCode).toBe(200);
+  });
+
+  it("管理者以外の001を外しても既存セッションに初期管理者の権限は移らない", async () => {
+    const { app, admin } = await setupAuth();
+    const staffMembers = catalog.staffMembers.map((member) => {
+      if (member.responsibleNumber === "001") return { ...member, role: "operator" };
+      if (member.responsibleNumber === "004") return { ...member, role: "admin" };
+      return member;
+    });
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: { ...catalog, staffMembers } })).statusCode).toBe(200);
+    const operator001 = await signInForTest(app, { eventId: "e1", responsibleNumber: "001", terminalId: "register-1" });
+    const otherAdmin = await signInForTest(app, { eventId: "e1", responsibleNumber: "004", terminalId: "register-1" });
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: otherAdmin, payload: {
+      ...catalog, staffMembers: staffMembers.filter((member) => member.responsibleNumber !== "001"),
+    } })).statusCode).toBe(200);
+    expect((await app.inject({ url: sessionUrl, headers: operator001 })).statusCode).toBe(401);
+    const initialAdmin = await signInForTest(app, { eventId: "e1", responsibleNumber: "001", terminalId: "register-1" });
+    expect((await app.inject({ url: sessionUrl, headers: initialAdmin })).json().actor.role).toBe("admin");
+  });
+
+  it("担当者を変えずにカタログを保存しても既存セッションは継続する", async () => {
+    const { app, admin, operator, manager } = await setupAuth();
+    expect((await app.inject({ method: "PUT", url: catalogUrl, headers: admin, payload: catalog })).statusCode).toBe(200);
+    for (const headers of [admin, operator, manager]) {
+      expect((await app.inject({ url: sessionUrl, headers })).statusCode).toBe(200);
+    }
+  });
+
+  it.each([
+    ["有効期間の開始前", 60_000, null],
+    ["有効期間の終了後", -120_000, -60_000],
+  ] as const)("担当者が%sなら既存セッションを拒否する", async (_label, fromOffsetMs, untilOffsetMs) => {
+    const { app, database, operator } = await setupAuth();
+    const now = Date.now();
+    database.prepare("UPDATE event_staff_assignments SET valid_from=?,valid_until=? WHERE event_id='e1' AND responsible_number='002'")
+      .run(new Date(now + fromOffsetMs).toISOString(), untilOffsetMs === null ? null : new Date(now + untilOffsetMs).toISOString());
+    expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(401);
+  });
+
+  it("既存セッションは発行から7日未満なら有効で、7日に達すると失効する", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const issuedAt = Date.parse("2026-12-06T00:00:00.000Z");
+    const expiresAt = issuedAt + 7 * 24 * 60 * 60 * 1_000;
+    try {
+      vi.setSystemTime(issuedAt);
+      const { app, operator } = await setupAuth();
+      vi.setSystemTime(expiresAt - 1);
+      expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(200);
+      vi.setSystemTime(expiresAt);
+      expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(401);
+      vi.setSystemTime(expiresAt + 1);
+      expect((await app.inject({ url: sessionUrl, headers: operator })).statusCode).toBe(401);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("権限マトリクス回帰", () => {
   it("F-175: サインオン前も商品カタログは取得できるが担当者情報は含まない", async () => {
