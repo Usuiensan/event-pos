@@ -9,6 +9,7 @@ export type AuthActor = { authSessionId: string; staffId: string; eventId: strin
 export type RequestLike = { method: string; headers: Record<string, string | string[] | undefined> };
 
 const cookieName = "event_pos_session";
+const sessionMaxAgeSeconds = 7 * 24 * 60 * 60;
 const roleRank: Record<StaffRole, number> = { operator: 1, manager: 2, admin: 3 };
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
@@ -34,7 +35,15 @@ export function createAuthSession(db: PosDatabase, input: { eventId: string; res
 export function findAuthActor(db: PosDatabase, request: RequestLike): AuthActor | undefined {
   const token = cookieValue(request);
   if (!token) return undefined;
-  const row = db.prepare("SELECT * FROM staff_auth_sessions WHERE token_sha256=? AND revoked_at IS NULL").get(sha256(token)) as Record<string, unknown> | undefined;
+  const now = new Date();
+  const currentTime = now.toISOString();
+  const issuedAfter = new Date(now.getTime() - sessionMaxAgeSeconds * 1000).toISOString();
+  const row = db.prepare(`SELECT s.auth_session_id,s.staff_id,s.event_id,s.responsible_number,s.terminal_id,s.csrf_token,a.display_name,a.role
+    FROM staff_auth_sessions s JOIN event_staff_assignments a
+      ON a.event_id=s.event_id AND a.responsible_number=s.responsible_number AND a.staff_id=s.staff_id
+    WHERE s.token_sha256=? AND s.revoked_at IS NULL AND s.created_at>?
+      AND a.active=1 AND (a.valid_until IS NULL OR a.valid_until>?)`)
+    .get(sha256(token), issuedAfter, currentTime);
   return row ? { authSessionId: String(row.auth_session_id), staffId: String(row.staff_id), eventId: String(row.event_id), responsibleNumber: String(row.responsible_number), displayName: String(row.display_name), role: row.role as StaffRole, terminalId: String(row.terminal_id), csrfToken: String(row.csrf_token) } : undefined;
 }
 
@@ -66,7 +75,7 @@ export function revokeAuthSession(db: PosDatabase, actor: AuthActor, reason = "s
 }
 
 export function setAuthCookie(reply: FastifyReply, token: string, secure: boolean): void {
-  reply.header("set-cookie", `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800${secure ? "; Secure" : ""}`);
+  reply.header("set-cookie", `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionMaxAgeSeconds}${secure ? "; Secure" : ""}`);
 }
 
 export function clearAuthCookie(reply: FastifyReply, secure: boolean): void {
